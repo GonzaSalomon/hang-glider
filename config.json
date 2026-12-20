@@ -1,0 +1,23 @@
+{
+  "wake_word": "skydive",
+  "stop_word": "stop sky",
+  "stop_mode": "keyword",
+  "activate_shortcut": [
+    "ctrl",
+    "shift",
+    "space"
+  ],
+  "stop_shortcut": {
+    "key": "esc",
+    "presses": 2,
+    "interval_ms": 150
+  },
+  "initial_grace_seconds": 4.0,
+  "silence_timeout_seconds": 2.5,
+  "silence_rms_threshold": 350.0,
+  "cooldown_seconds": 3.0,
+  "max_listen_seconds": 0.0,
+  "audio_device": null,
+  "sample_rate": 16000,
+  "sound_feedback": true
+}

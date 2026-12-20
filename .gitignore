@@ -1,0 +1,30 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local Vosk speech models (auto-downloaded on first run)
+models/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+
+# Runtime logs and temporary files
+app.log
+app.log.*
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
