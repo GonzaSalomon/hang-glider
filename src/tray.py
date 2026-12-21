@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wintypes
 import logging
 import os
 import subprocess
 import sys
 import threading
-from typing import Any, Callable
-
-from PIL import Image, ImageDraw
-import pystray
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
 
 from src.audio_engine import EngineState
 from src.config import AppConfig, ConfigManager
@@ -21,10 +21,68 @@ from src.constants import (
     APP_DISPLAY_NAME,
     APP_NAME,
     STOP_MODE_LABELS,
+    VOICE_SHORTCUT_PRESETS,
 )
 from src.startup import is_startup_enabled, set_startup_enabled
+from src.win_guard import is_process_elevated
+
+if TYPE_CHECKING:
+    from PIL import Image
+    import pystray
 
 logger = logging.getLogger(__name__)
+
+_NON_EDITOR_EXECUTABLES = frozenset(
+    {
+        "openwith.exe",
+        "rundll32.exe",
+        "msedge.exe",
+        "chrome.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "iexplore.exe",
+    }
+)
+
+
+def _is_valid_json_editor(executable_path: str | None) -> bool:
+    """Return True if executable_path points to a real editor rather than OpenWith/browser."""
+    if not executable_path:
+        return False
+    stripped = executable_path.strip()
+    if not stripped:
+        return False
+    return os.path.basename(stripped).lower() not in _NON_EDITOR_EXECUTABLES
+
+
+def _get_windows_json_association() -> str | None:
+    """Query the Windows default executable registered for .json files."""
+    if sys.platform != "win32":
+        return None
+    try:
+        shlwapi = ctypes.windll.shlwapi  # type: ignore[attr-defined]
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(len(buf))
+        hr = shlwapi.AssocQueryStringW(
+            0, 2, ".json", None, buf, ctypes.byref(size)
+        )
+        if hr == 0 and buf.value:
+            return buf.value
+    except Exception:
+        return None
+    return None
+
+
+def open_config_file(config_path: Path) -> None:
+    """Open config.json in a registered editor, falling back to Notepad on Windows."""
+    if sys.platform == "win32":
+        if _is_valid_json_editor(_get_windows_json_association()):
+            os.startfile(str(config_path))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["notepad.exe", str(config_path)])
+    else:
+        subprocess.Popen(["xdg-open", str(config_path)])
 
 # Color palette reflecting live state in the Windows System Tray
 STATE_COLORS: dict[EngineState, tuple[str, str]] = {
@@ -38,6 +96,8 @@ STATE_COLORS: dict[EngineState, tuple[str, str]] = {
 
 def create_tray_icon_image(state: EngineState, size: int = 64) -> Image.Image:
     """Generate a crisp anti-aliased hang-glider status badge icon for the tray."""
+    from PIL import Image, ImageDraw
+
     scale = 4
     canvas_size = size * scale
     fill_color, border_color = STATE_COLORS.get(
@@ -77,10 +137,16 @@ class TrayController:
         config_manager: ConfigManager,
         on_toggle_pause: Callable[[], None],
         on_exit: Callable[[], None],
+        on_restart_as_admin: Callable[[], None] | None = None,
+        on_open_settings: Callable[[], None] | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._on_toggle_pause = on_toggle_pause
         self._on_exit = on_exit
+        self._on_restart_as_admin = on_restart_as_admin
+        self._on_open_settings = on_open_settings
+
+        import pystray
 
         self._lock = threading.RLock()
         self._state: EngineState = EngineState.LOADING
@@ -136,6 +202,8 @@ class TrayController:
         return tip[:127]
 
     def _build_menu(self) -> pystray.Menu:
+        import pystray
+
         wake_items = [
             pystray.MenuItem(
                 word,
@@ -166,7 +234,17 @@ class TrayController:
             for mode in ALLOWED_STOP_MODES
         ]
 
-        return pystray.Menu(
+        voice_shortcut_items = [
+            pystray.MenuItem(
+                label,
+                self._make_voice_shortcut_handler(keys),
+                checked=self._make_voice_shortcut_checked(keys),
+                radio=True,
+            )
+            for label, keys in VOICE_SHORTCUT_PRESETS
+        ]
+
+        menu_items: list[Any] = [
             pystray.MenuItem(lambda _: self._status_label(), None, enabled=False),
             pystray.MenuItem(
                 lambda _: (
@@ -182,6 +260,7 @@ class TrayController:
             pystray.MenuItem("Wake Word", pystray.Menu(*wake_items)),
             pystray.MenuItem("Stop Word", pystray.Menu(*stop_items)),
             pystray.MenuItem("Stop Mode", pystray.Menu(*stop_mode_items)),
+            pystray.MenuItem("Voice Shortcut", pystray.Menu(*voice_shortcut_items)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Open Config", self._handle_open_config),
             pystray.MenuItem(
@@ -189,9 +268,27 @@ class TrayController:
                 self._handle_toggle_startup,
                 checked=lambda _: is_startup_enabled(),
             ),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Exit", self._handle_exit),
+        ]
+        if self._on_restart_as_admin is not None:
+            menu_items.append(
+                pystray.MenuItem(
+                    lambda _: (
+                        "Running as Administrator"
+                        if is_process_elevated()
+                        else "Restart as Administrator"
+                    ),
+                    self._handle_restart_as_admin,
+                    enabled=lambda _: not is_process_elevated(),
+                    checked=lambda _: is_process_elevated(),
+                )
+            )
+        menu_items.extend(
+            [
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Exit", self._handle_exit),
+            ]
         )
+        return pystray.Menu(*menu_items)
 
     def _is_paused(self) -> bool:
         with self._lock:
@@ -231,6 +328,28 @@ class TrayController:
     def _make_stop_mode_checked(self, mode: str) -> Callable[[Any], bool]:
         return lambda _: self._config_manager.get().stop_mode == mode
 
+    def _make_voice_shortcut_handler(
+        self, keys: tuple[str, ...]
+    ) -> Callable[[Any, Any], None]:
+        def _handler(icon: Any, item: Any) -> None:
+            self._config_manager.set_voice_toggle_shortcut(keys)
+            self.refresh()
+
+        return _handler
+
+    def _make_voice_shortcut_checked(
+        self, keys: tuple[str, ...]
+    ) -> Callable[[Any], bool]:
+        return lambda _: self._config_manager.get().voice_toggle_shortcut == keys
+
+    def _handle_restart_as_admin(self, icon: Any, item: Any) -> None:
+        if self._on_restart_as_admin is None:
+            return
+        try:
+            self._on_restart_as_admin()
+        except Exception:
+            logger.exception("Error while restarting as Administrator from tray")
+
     def _handle_toggle_pause(self, icon: Any, item: Any) -> None:
         try:
             self._on_toggle_pause()
@@ -238,14 +357,17 @@ class TrayController:
             logger.exception("Error while toggling pause state from tray")
 
     def _handle_open_config(self, icon: Any, item: Any) -> None:
+        if self._on_open_settings is not None:
+            try:
+                self._on_open_settings()
+                return
+            except Exception:
+                logger.exception("Failed to open Settings UI; falling back to raw config file")
         config_path = self._config_manager.path
         if not config_path.exists():
             self._config_manager.get()
         try:
-            if sys.platform == "win32":
-                os.startfile(str(config_path))  # type: ignore[attr-defined]
-            else:
-                subprocess.Popen(["xdg-open", str(config_path)])
+            open_config_file(config_path)
             logger.info("Opened config file: %s", config_path)
         except OSError as exc:
             logger.error("Failed to open config.json (%s): %s", config_path, exc)

@@ -49,6 +49,8 @@ echo Running PyInstaller (--onefile --noconsole)...
     --hidden-import vosk ^
     --hidden-import sounddevice ^
     --hidden-import winsound ^
+    --hidden-import tkinter ^
+    --hidden-import tkinter.ttk ^
     --hidden-import pystray._win32 ^
     --hidden-import pynput.keyboard._win32 ^
     --hidden-import pynput.mouse._win32 ^

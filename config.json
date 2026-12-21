@@ -1,19 +1,27 @@
 {
   "wake_word": "skydive",
   "stop_word": "stop sky",
-  "stop_mode": "keyword",
+  "stop_mode": "both",
+  "launch_mode": "executable",
+  "skydive_launch_target": "shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!Skydive",
   "activate_shortcut": [
     "ctrl",
     "shift",
     "space"
   ],
-  "stop_shortcut": {
-    "key": "esc",
-    "presses": 2,
-    "interval_ms": 150
-  },
-  "initial_grace_seconds": 4.0,
-  "silence_timeout_seconds": 2.5,
+  "voice_toggle_shortcut": [
+    "ctrl",
+    "d"
+  ],
+  "voice_toggle_delay_ms": 1000,
+  "target_process_name": "ChatGPT.exe",
+  "skydive_process_name": "Skydive.exe",
+  "require_target_process": true,
+  "close_via_window": true,
+  "force_close_on_timeout": true,
+  "stop_shortcut": null,
+  "initial_grace_seconds": 7.0,
+  "silence_timeout_seconds": 7.0,
   "silence_rms_threshold": 350.0,
   "cooldown_seconds": 3.0,
   "max_listen_seconds": 0.0,

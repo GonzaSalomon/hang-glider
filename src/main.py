@@ -7,6 +7,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,9 @@ from src.model_downloader import (
 )
 from src.paths import get_vosk_model_dir
 from src.recognizer import KeywordRecognizer
-from src.tray import TrayController
+from src.settings_ui import SettingsWindowController
+from src.tray import TrayController, open_config_file
+from src.win_guard import is_process_elevated, relaunch_as_admin
 
 logger = logging.getLogger("hang_glider.main")
 
@@ -41,20 +44,30 @@ class SingleInstanceLock:
         self._name = name
         self._handle: Any = None
 
-    def acquire(self) -> bool:
+    def acquire(self, retry_timeout: float = 0.0) -> bool:
         if sys.platform != "win32":
             return True
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        kernel32.SetLastError(0)
-        handle = kernel32.CreateMutexW(None, False, self._name)
-        if not handle:
-            return True
-        already_exists = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
-        if already_exists:
-            kernel32.CloseHandle(handle)
-            return False
-        self._handle = handle
-        return True
+        import ctypes.wintypes as wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        deadline = time.monotonic() + max(0.0, retry_timeout)
+        while True:
+            ctypes.set_last_error(0)
+            handle = kernel32.CreateMutexW(None, False, self._name)
+            err = ctypes.get_last_error()
+            already_running = (handle and err == 183) or (not handle and err == 5)
+            if not already_running:
+                if handle:
+                    self._handle = handle
+                return True
+            if handle:
+                kernel32.CloseHandle(handle)
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.15)
 
     def release(self) -> None:
         if self._handle and sys.platform == "win32":
@@ -73,10 +86,34 @@ class HangGliderApp:
         self._engine_lock = threading.Lock()
         self._engine: AudioEngine | None = None
         self._config_manager = ConfigManager()
+        self._settings_ui = SettingsWindowController(
+            config_manager=self._config_manager,
+            on_open_raw_json=lambda: open_config_file(self._config_manager.path),
+            on_saved=self._refresh_tray,
+            on_restart_as_admin=self._handle_restart_as_admin,
+        )
         self._tray = TrayController(
             config_manager=self._config_manager,
             on_toggle_pause=self._handle_toggle_pause,
             on_exit=self.shutdown,
+            on_restart_as_admin=self._handle_restart_as_admin,
+            on_open_settings=self._settings_ui.open,
+        )
+
+    def _refresh_tray(self) -> None:
+        self._tray.refresh()
+
+    def _handle_restart_as_admin(self) -> None:
+        if relaunch_as_admin("--restarting"):
+            logger.info("Elevated instance launched; exiting current instance.")
+            self.stop()
+        else:
+            logger.info("Administrator restart cancelled or failed.")
+
+    def _handle_uipi_blocked(self, proc_name: str) -> None:
+        self._tray.notify(
+            f"{proc_name} runs elevated. Right-click Hang Glider -> 'Restart as Administrator' so the microphone shortcut works.",
+            title=APP_DISPLAY_NAME,
         )
 
     def _handle_toggle_pause(self) -> None:
@@ -167,6 +204,7 @@ class HangGliderApp:
             recognizer=recognizer,
             actions=ActionDispatcher(),
             on_state_change=self._tray.set_state,
+            on_uipi_blocked=self._handle_uipi_blocked,
         )
         with self._engine_lock:
             self._engine = engine
@@ -182,7 +220,7 @@ class HangGliderApp:
             )
 
     def run(self) -> None:
-        logger.info("Starting %s...", APP_DISPLAY_NAME)
+        logger.info("Starting %s (elevated=%s)...", APP_DISPLAY_NAME, is_process_elevated())
         self._tray.run(setup=self._bootstrap_worker)
 
     def stop(self) -> None:
@@ -193,6 +231,7 @@ class HangGliderApp:
         if self._shutdown_event.is_set():
             return
         self._shutdown_event.set()
+        self._settings_ui.close()
         with self._engine_lock:
             engine = self._engine
         if engine is not None:
@@ -203,8 +242,9 @@ class HangGliderApp:
 def main() -> int:
     setup_logging(console=not bool(getattr(sys, "frozen", False)))
 
+    restarting = "--restarting" in sys.argv[1:]
     instance_lock = SingleInstanceLock()
-    if not instance_lock.acquire():
+    if not instance_lock.acquire(retry_timeout=5.0 if restarting else 0.0):
         logger.warning("%s is already running. Exiting duplicate instance.", APP_DISPLAY_NAME)
         return 0
 

@@ -11,23 +11,34 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.constants import (
+    ALLOWED_LAUNCH_MODES,
     ALLOWED_STOP_MODES,
     ALLOWED_STOP_WORDS,
     ALLOWED_WAKE_WORDS,
     CONFIG_POLL_INTERVAL_SECONDS,
     DEFAULT_ACTIVATE_SHORTCUT,
+    DEFAULT_CLOSE_VIA_WINDOW,
     DEFAULT_COOLDOWN_SECONDS,
+    DEFAULT_FORCE_CLOSE_ON_TIMEOUT,
     DEFAULT_INITIAL_GRACE_SECONDS,
+    DEFAULT_LAUNCH_MODE,
     DEFAULT_MAX_LISTEN_SECONDS,
+    DEFAULT_REQUIRE_TARGET_PROCESS,
     DEFAULT_SAMPLE_RATE,
     DEFAULT_SILENCE_RMS_THRESHOLD,
     DEFAULT_SILENCE_TIMEOUT_SECONDS,
+    DEFAULT_SKYDIVE_LAUNCH_TARGET,
+    DEFAULT_SKYDIVE_PROCESS_NAME,
     DEFAULT_SOUND_FEEDBACK,
     DEFAULT_STOP_MODE,
+    DEFAULT_STOP_SHORTCUT,
     DEFAULT_STOP_SHORTCUT_INTERVAL_MS,
     DEFAULT_STOP_SHORTCUT_KEY,
     DEFAULT_STOP_SHORTCUT_PRESSES,
     DEFAULT_STOP_WORD,
+    DEFAULT_TARGET_PROCESS_NAME,
+    DEFAULT_VOICE_TOGGLE_DELAY_MS,
+    DEFAULT_VOICE_TOGGLE_SHORTCUT,
     DEFAULT_WAKE_WORD,
 )
 from src.paths import get_config_path
@@ -58,8 +69,17 @@ class AppConfig:
     wake_word: str = DEFAULT_WAKE_WORD
     stop_word: str = DEFAULT_STOP_WORD
     stop_mode: str = DEFAULT_STOP_MODE
+    launch_mode: str = DEFAULT_LAUNCH_MODE
+    skydive_launch_target: str = DEFAULT_SKYDIVE_LAUNCH_TARGET
     activate_shortcut: tuple[str, ...] = DEFAULT_ACTIVATE_SHORTCUT
-    stop_shortcut: StopShortcutConfig = field(default_factory=StopShortcutConfig)
+    voice_toggle_shortcut: tuple[str, ...] = DEFAULT_VOICE_TOGGLE_SHORTCUT
+    voice_toggle_delay_ms: int = DEFAULT_VOICE_TOGGLE_DELAY_MS
+    target_process_name: str | None = DEFAULT_TARGET_PROCESS_NAME
+    skydive_process_name: str | None = DEFAULT_SKYDIVE_PROCESS_NAME
+    require_target_process: bool = DEFAULT_REQUIRE_TARGET_PROCESS
+    close_via_window: bool = DEFAULT_CLOSE_VIA_WINDOW
+    force_close_on_timeout: bool = DEFAULT_FORCE_CLOSE_ON_TIMEOUT
+    stop_shortcut: tuple[str, ...] | StopShortcutConfig = ()
     initial_grace_seconds: float = DEFAULT_INITIAL_GRACE_SECONDS
     silence_timeout_seconds: float = DEFAULT_SILENCE_TIMEOUT_SECONDS
     silence_rms_threshold: float = DEFAULT_SILENCE_RMS_THRESHOLD
@@ -74,8 +94,27 @@ class AppConfig:
             "wake_word": self.wake_word,
             "stop_word": self.stop_word,
             "stop_mode": self.stop_mode,
+            "launch_mode": self.launch_mode,
+            "skydive_launch_target": self.skydive_launch_target,
             "activate_shortcut": list(self.activate_shortcut),
-            "stop_shortcut": self.stop_shortcut.to_dict(),
+            "voice_toggle_shortcut": (
+                list(self.voice_toggle_shortcut)
+                if self.voice_toggle_shortcut
+                else None
+            ),
+            "voice_toggle_delay_ms": self.voice_toggle_delay_ms,
+            "target_process_name": self.target_process_name,
+            "skydive_process_name": self.skydive_process_name,
+            "require_target_process": self.require_target_process,
+            "close_via_window": self.close_via_window,
+            "force_close_on_timeout": self.force_close_on_timeout,
+            "stop_shortcut": (
+                list(self.stop_shortcut)
+                if isinstance(self.stop_shortcut, tuple)
+                else self.stop_shortcut.to_dict()
+                if isinstance(self.stop_shortcut, StopShortcutConfig)
+                else None
+            ),
             "initial_grace_seconds": self.initial_grace_seconds,
             "silence_timeout_seconds": self.silence_timeout_seconds,
             "silence_rms_threshold": self.silence_rms_threshold,
@@ -203,16 +242,80 @@ def _validate_activate_shortcut(raw_value: Any) -> tuple[str, ...]:
     return tuple(items)
 
 
-def _validate_stop_shortcut(raw_value: Any) -> StopShortcutConfig:
-    """Validate stop_shortcut dictionary."""
+def _validate_optional_shortcut(
+    field_name: str,
+    raw_value: Any,
+    default: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Validate an optional hotkey chord (list of keys, '+'-separated string, or null/[] to disable)."""
+    if raw_value is _MISSING:
+        return default
+    if raw_value is None or raw_value == []:
+        return ()
+    if isinstance(raw_value, str):
+        if not raw_value.strip():
+            return ()
+        items = [part.strip().lower() for part in raw_value.split("+") if part.strip()]
+        return tuple(items)
+    if isinstance(raw_value, list) and all(isinstance(k, str) for k in raw_value):
+        items = [k.strip().lower() for k in raw_value if k.strip()]
+        return tuple(items)
+    logger.warning(
+        "Invalid '%s' value %r. Falling back to %s.",
+        field_name,
+        raw_value,
+        list(default),
+    )
+    return default
+
+
+def _validate_target_process_name(
+    raw_value: Any,
+    field_name: str = "target_process_name",
+    default: str = DEFAULT_TARGET_PROCESS_NAME,
+) -> str | None:
+    """Validate a Windows process name (exe basename string, or null/empty to disable)."""
+    if raw_value is _MISSING:
+        return default
     if raw_value is None:
-        return StopShortcutConfig()
+        return None
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        return stripped if stripped else None
+    logger.warning(
+        "Invalid '%s' value %r. Falling back to %r.",
+        field_name,
+        raw_value,
+        default,
+    )
+    return default
+
+
+def _validate_stop_shortcut(raw_value: Any) -> tuple[str, ...] | StopShortcutConfig:
+    """Validate stop_shortcut as a hotkey chord list/string, null/[] to disable, or legacy object."""
+    if raw_value is _MISSING:
+        return ()
+    if raw_value is None or raw_value == []:
+        return ()
+
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if not stripped:
+            return ()
+        items = [part.strip().lower() for part in stripped.split("+") if part.strip()]
+        return tuple(items)
+
+    if isinstance(raw_value, list) and all(isinstance(k, str) for k in raw_value):
+        items = [k.strip().lower() for k in raw_value if k.strip()]
+        return tuple(items)
+
     if not isinstance(raw_value, dict):
         logger.warning(
-            "Invalid 'stop_shortcut' value %r (expected object). Falling back to default.",
+            "Invalid 'stop_shortcut' value %r (expected shortcut list/string, null, or object). Falling back to %s.",
             raw_value,
+            list(DEFAULT_STOP_SHORTCUT),
         )
-        return StopShortcutConfig()
+        return DEFAULT_STOP_SHORTCUT
 
     raw_key = raw_value.get("key", DEFAULT_STOP_SHORTCUT_KEY)
     if isinstance(raw_key, str) and raw_key.strip():
@@ -287,21 +390,91 @@ def validate_config_dict(raw: dict[str, Any]) -> AppConfig:
         ALLOWED_STOP_MODES,
         DEFAULT_STOP_MODE,
     )
+    launch_mode = _validate_closed_choice(
+        "launch_mode",
+        raw.get("launch_mode", _MISSING),
+        ALLOWED_LAUNCH_MODES,
+        DEFAULT_LAUNCH_MODE,
+    )
+    raw_launch_target = raw.get("skydive_launch_target", _MISSING)
+    if raw_launch_target is _MISSING:
+        skydive_launch_target = DEFAULT_SKYDIVE_LAUNCH_TARGET
+    elif isinstance(raw_launch_target, str) and raw_launch_target.strip():
+        skydive_launch_target = raw_launch_target.strip()
+    else:
+        logger.warning(
+            "Invalid 'skydive_launch_target' value %r. Falling back to default %r.",
+            raw_launch_target,
+            DEFAULT_SKYDIVE_LAUNCH_TARGET,
+        )
+        skydive_launch_target = DEFAULT_SKYDIVE_LAUNCH_TARGET
     activate_shortcut = _validate_activate_shortcut(raw.get("activate_shortcut"))
-    stop_shortcut = _validate_stop_shortcut(raw.get("stop_shortcut"))
+    voice_toggle_shortcut = _validate_optional_shortcut(
+        "voice_toggle_shortcut",
+        raw.get("voice_toggle_shortcut", _MISSING),
+        DEFAULT_VOICE_TOGGLE_SHORTCUT,
+    )
+    voice_toggle_delay_ms = _validate_int(
+        "voice_toggle_delay_ms",
+        raw.get("voice_toggle_delay_ms"),
+        DEFAULT_VOICE_TOGGLE_DELAY_MS,
+        min_value=0,
+        max_value=5000,
+    )
+    target_process_name = _validate_target_process_name(
+        raw.get("target_process_name", _MISSING),
+        field_name="target_process_name",
+        default=DEFAULT_TARGET_PROCESS_NAME,
+    )
+    skydive_process_name = _validate_target_process_name(
+        raw.get("skydive_process_name", _MISSING),
+        field_name="skydive_process_name",
+        default=DEFAULT_SKYDIVE_PROCESS_NAME,
+    )
+    raw_require = raw.get("require_target_process", DEFAULT_REQUIRE_TARGET_PROCESS)
+    if isinstance(raw_require, bool):
+        require_target_process = raw_require
+    else:
+        logger.warning(
+            "Invalid 'require_target_process' value %r (expected boolean). Falling back to %s.",
+            raw_require,
+            DEFAULT_REQUIRE_TARGET_PROCESS,
+        )
+        require_target_process = DEFAULT_REQUIRE_TARGET_PROCESS
+    raw_close_via = raw.get("close_via_window", DEFAULT_CLOSE_VIA_WINDOW)
+    if isinstance(raw_close_via, bool):
+        close_via_window = raw_close_via
+    else:
+        logger.warning(
+            "Invalid 'close_via_window' value %r (expected boolean). Falling back to %s.",
+            raw_close_via,
+            DEFAULT_CLOSE_VIA_WINDOW,
+        )
+        close_via_window = DEFAULT_CLOSE_VIA_WINDOW
+    raw_force_close = raw.get("force_close_on_timeout", DEFAULT_FORCE_CLOSE_ON_TIMEOUT)
+    if isinstance(raw_force_close, bool):
+        force_close_on_timeout = raw_force_close
+    else:
+        logger.warning(
+            "Invalid 'force_close_on_timeout' value %r (expected boolean). Falling back to %s.",
+            raw_force_close,
+            DEFAULT_FORCE_CLOSE_ON_TIMEOUT,
+        )
+        force_close_on_timeout = DEFAULT_FORCE_CLOSE_ON_TIMEOUT
+    stop_shortcut = _validate_stop_shortcut(raw.get("stop_shortcut", _MISSING))
     initial_grace = _validate_float(
         "initial_grace_seconds",
         raw.get("initial_grace_seconds"),
         DEFAULT_INITIAL_GRACE_SECONDS,
         min_value=0.5,
-        max_value=60.0,
+        max_value=300.0,
     )
     silence_timeout = _validate_float(
         "silence_timeout_seconds",
         raw.get("silence_timeout_seconds"),
         DEFAULT_SILENCE_TIMEOUT_SECONDS,
         min_value=0.3,
-        max_value=120.0,
+        max_value=300.0,
     )
     silence_rms = _validate_float(
         "silence_rms_threshold",
@@ -348,7 +521,16 @@ def validate_config_dict(raw: dict[str, Any]) -> AppConfig:
         wake_word=wake_word,
         stop_word=stop_word,
         stop_mode=stop_mode,
+        launch_mode=launch_mode,
+        skydive_launch_target=skydive_launch_target,
         activate_shortcut=activate_shortcut,
+        voice_toggle_shortcut=voice_toggle_shortcut,
+        voice_toggle_delay_ms=voice_toggle_delay_ms,
+        target_process_name=target_process_name,
+        skydive_process_name=skydive_process_name,
+        require_target_process=require_target_process,
+        close_via_window=close_via_window,
+        force_close_on_timeout=force_close_on_timeout,
         stop_shortcut=stop_shortcut,
         initial_grace_seconds=initial_grace,
         silence_timeout_seconds=silence_timeout,
@@ -489,6 +671,39 @@ class ConfigManager:
             return current
         logger.info("Stop mode updated to %r", mode)
         return self._replace_and_save(replace(current, stop_mode=mode))
+
+    def set_voice_toggle_shortcut(self, shortcut: tuple[str, ...]) -> AppConfig:
+        """Update the voice-mode toggle shortcut chord (or () to disable) and persist."""
+        normalized = tuple(k.strip().lower() for k in shortcut if k.strip())
+        current = self.get()
+        if current.voice_toggle_shortcut == normalized:
+            return current
+        logger.info(
+            "Voice toggle shortcut updated to %s",
+            "+".join(normalized) if normalized else "(disabled)",
+        )
+        return self._replace_and_save(replace(current, voice_toggle_shortcut=normalized))
+
+    def update_config(self, updates: dict[str, Any]) -> AppConfig:
+        """Merge partial updates, strictly validate via validate_config_dict, persist, and notify."""
+        current = self.get()
+        merged = current.to_dict()
+        merged.update(updates)
+        validated = validate_config_dict(merged)
+        if validated == current:
+            return current
+        logger.info(
+            "Configuration updated (wake=%r, stop=%r, mode=%r, voice_shortcut=%s, grace=%.1fs, silence=%.1fs)",
+            validated.wake_word,
+            validated.stop_word,
+            validated.stop_mode,
+            "+".join(validated.voice_toggle_shortcut)
+            if validated.voice_toggle_shortcut
+            else "none",
+            validated.initial_grace_seconds,
+            validated.silence_timeout_seconds,
+        )
+        return self._replace_and_save(validated)
 
     def reload_if_changed(self) -> bool:
         """Check if config.json changed on disk; validate and hot-reload if valid."""

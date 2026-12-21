@@ -2,7 +2,7 @@
 
 A lightweight, **100% local** Windows System Tray wake-word and hotkey helper built to work with the ChatGPT desktop app's **Skydive** feature on Windows 10/11.
 
-Say a wake word locally to activate Skydive (`Ctrl + Shift + Space`), and stop Skydive cleanly (`Esc` twice, 150 ms apart) via a **stop keyword**, **automatic silence detection**, or **both**—so an idle live microphone never burns through your usage limits.
+Say a wake word locally to open **Skydive** directly (`Skydive.exe`) and toggle voice mode (`Ctrl + D` or `Ctrl + Shift + Space`), and close `Skydive.exe` cleanly (`WM_CLOSE` with a `Skydive.exe`-only fallback) via a **stop keyword**, **automatic silence detection** (default `7.0` s), or **both**—so an idle Skydive window never burns through your usage limits.
 
 > **Disclaimer:** `hang-glider` is an independent, unofficial open-source project and is **not affiliated with, endorsed by, or sponsored by OpenAI**. It never connects to OpenAI APIs or servers, never reads or modifies the ChatGPT application, and only sends standard user-facing Windows keyboard shortcuts. Inspired by [`casperamy/hey-skydive`](https://github.com/casperamy/hey-skydive) (macOS) and built from scratch for Windows.
 
@@ -27,7 +27,7 @@ Say a wake word locally to activate Skydive (`Ctrl + Shift + Space`), and stop S
    ```
 3. Extract the zip to a permanent folder (e.g., `C:\Tools\hang-glider\`) and double-click `hang-glider.exe`.
 4. On first run, `hang-glider.exe` automatically downloads the ~40 MB local Vosk English model into `models/` and shows a Windows tray notification when ready.
-5. Make sure the ChatGPT desktop app is open with Skydive enabled (default Windows shortcut: `Ctrl + Shift + Space`, configurable in ChatGPT under *Settings → Integrations → Skydive*).
+5. Make sure the ChatGPT desktop app is installed with Skydive enabled. Because Windows runs `Skydive.exe` with elevated integrity (`High Integrity / UIAccess`), right-click the **Hang Glider** tray icon → **Restart as Administrator** (or click **Restart as Admin** inside **Open Config**) so Windows UIPI allows `Ctrl + D` to reach `Skydive.exe`.
 
 > **Windows SmartScreen Note:** Because `hang-glider.exe` is an open-source PyInstaller build without a paid EV code-signing certificate, Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch. You can verify the `SHA256SUMS.txt` checksum, inspect the source code, or build locally from source with `build.bat --install`.
 
@@ -58,26 +58,29 @@ python test_mic.py
 `hang-glider` runs a clean two-state machine (`IDLE` and `LISTENING_COMMAND`) plus a `PAUSED` operational state:
 
 ```text
-  ┌──────────────┐   wake_word detected        ┌──────────────────────┐
-  │     IDLE     │ ──────────────────────────► │  LISTENING_COMMAND   │
-  │ (Green icon) │  + Ctrl+Shift+Space         │     (Blue icon)      │
-  │              │  + Start tone (winsound)    │                      │
-  │   cooldown   │ ◄────────────────────────── │ • stop_word match    │
-  │   enforced   │  + Esc x2 (150 ms apart)    │ • OR auto_silence    │
-  └──────────────┘  + Stop tone (winsound)     └──────────────────────┘
+  ┌──────────────┐   wake_word detected         ┌──────────────────────┐
+  │     IDLE     │ ───────────────────────────► │  LISTENING_COMMAND   │
+  │ (Green icon) │  + Open Skydive.exe          │     (Blue icon)      │
+  │              │  + Focus & Ctrl+D (voice)    │                      │
+  │   cooldown   │ ◄─────────────────────────── │ • stop_word match    │
+  │   enforced   │  + Close Skydive.exe         │ • OR 7 s silence     │
+  └──────────────┘  + Stop tone (winsound)      │ • OR manual close    │
+                                                └──────────────────────┘
 ```
 
 1. **`IDLE` (Green tray icon):**
-   - Listens exclusively for the active `wake_word` using Vosk with restricted grammar `["<wake_word>", "[unk]"]`.
+   - Listens exclusively for the active `wake_word` using Vosk with a restricted grammar containing phonetic decoys and `[unk]`.
    - Enforces `cooldown_seconds` (default `3.0` s) after returning from `LISTENING_COMMAND` to prevent immediate re-triggers.
-   - Upon detection, sends `Ctrl + Shift + Space`, plays a brief start tone, resets recognizers, and transitions to `LISTENING_COMMAND`.
+   - **Direct Launch (default `launch_mode: "executable"`):** Opens Skydive directly via Windows' official MSIX entry (`shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!Skydive`) without pressing `Ctrl + Shift + Space`—avoiding keyboard-layout toggling and shortcut conflicts with other apps. (Skips launching if `Skydive.exe` is already running.)
+   - Focuses `Skydive.exe`, verifies the foreground window belongs to `Skydive.exe` (or `ChatGPT.exe`), and only then sends `voice_toggle_shortcut` (`Ctrl + D`) to start voice listening. Plays a brief start tone and transitions to `LISTENING_COMMAND`.
 
 2. **`LISTENING_COMMAND` (Blue tray icon):**
-   - **Keyword stop** (`stop_mode`: `"keyword"` or `"both"`): Runs a dedicated stop-word Vosk recognizer (`["<stop_word>", "[unk]"]`). Saying the active `stop_word` immediately sends double `Esc`, plays a stop tone, and returns to `IDLE`.
-   - **Auto-silence stop** (`stop_mode`: `"auto_silence"` or `"both"`):
+   - **Auto-sync on manual close:** If you manually close `Skydive.exe`, `hang-glider` detects it exited and returns to green `IDLE` automatically without sending stray shortcuts.
+   - **Keyword close** (`stop_mode`: `"keyword"` or `"both"`): Saying the active `stop_word` immediately closes `Skydive.exe` completely (`WM_CLOSE` first, then strict `Skydive.exe`-only process termination fallback—never touching `ChatGPT.exe`), plays a stop tone, and returns to `IDLE`.
+   - **Auto-silence close** (`stop_mode`: `"auto_silence"` or `"both"`):
      - Ignores a 300 ms tone-guard window so speaker bleed from the start beep cannot fake speech onset.
-     - Waits up to `initial_grace_seconds` (default `4.0` s) for speech onset (with 150 ms debounce against transient clicks). If no speech occurs during the grace period, automatically stops to guard against accidental triggers.
-     - Once speech is detected and followed by continuous silence for `silence_timeout_seconds`, sends double `Esc`, plays the stop tone, and returns to `IDLE`.
+     - Waits up to `initial_grace_seconds` (default **`7.0` s**, configurable up to `300.0` s) for speech onset; if no speech occurs, closes `Skydive.exe` automatically.
+     - Once speech is detected and followed by continuous silence for `silence_timeout_seconds` (default **`7.0` s**, configurable up to `300.0` s), closes `Skydive.exe` completely, plays the stop tone, and returns to `IDLE`.
 
 3. **`PAUSED` (Gray tray icon):**
    - Suspends listening and closes the microphone stream completely until resumed.
@@ -86,14 +89,15 @@ python test_mic.py
 
 ---
 
-## Choosing the Right Stop Mode (`keyword` vs. `auto_silence` vs. `both`)
+## Choosing the Right Stop Mode (`both` vs. `keyword` vs. `auto_silence`)
 
-In ChatGPT Skydive on Windows, pressing **`Esc` twice within 1 second immediately halts the active Skydive task or voice session**. Keep this in mind when choosing your mode:
+Because leaving Skydive open continues to consume usage even when idle, `hang-glider` **closes `Skydive.exe` completely** (graceful `WM_CLOSE` first, falling back to `Ctrl + Shift + Space`) instead of only muting voice:
 
-- **`"keyword"` *(default — recommended for active Skydive tasks)***: Lets Skydive work silently on your screen for as long as needed without interruption. When your task is complete, say your stop word (e.g., `"stop sky"` or `"stop listening"`) to end the session hands-free.
-- **`"auto_silence"` / `"both"`**: Ideal if you want automatic shutoff after finishing a short spoken request, **or** if you raise `silence_timeout_seconds` (supported up to `120.0` s, e.g., `15.0`–`30.0` s) as an idle safety timeout. Be aware that a very short timeout (like `2.5` s) may trigger double `Esc` while Skydive is still executing a multi-step task, especially if you use headphones.
+- **`"both"` *(default)***: Automatically closes `Skydive.exe` after **`7.0` s** of silence (or grace period without speech), OR earlier whenever you say your stop word (e.g., `"stop sky"` or `"stop listening"`).
+- **`"keyword"`**: Keeps `Skydive.exe` open until you explicitly say your stop word—useful if you want Skydive to work silently on a long task without closing after 7 seconds.
+- **`"auto_silence"`**: Closes `Skydive.exe` solely via the configurable silence timeout (`0.3`–`300.0` s).
 
-> **Windows Text-Box Caveat:** Per ChatGPT Skydive's Windows shortcut behavior, double `Esc` stops Skydive when focus is **outside** the Skydive text input box (if your cursor is inside the text field, `Esc` may clear your draft text first). You can customize both `activate_shortcut` and `stop_shortcut` in `config.json`.
+> **Windows Note:** You can raise or lower `silence_timeout_seconds`, `initial_grace_seconds`, and other options in the native **Hang Glider Settings** window (right-click the tray icon → **Open Config**). Changes apply immediately without restarting; manual edits to `config.json` (via the **Edit JSON...** button) also hot-reload within ~1.5 s.
 
 ---
 
@@ -116,9 +120,9 @@ Arbitrary custom words are strictly blocked to guarantee fast, accurate local gr
   4. `"cancel"`
 
 - **Allowed Stop Modes (`stop_mode`):**
-  - `"keyword"` *(default)* — `Keyword Only`
+  - `"both"` *(default)* — `Both`
+  - `"keyword"` — `Keyword Only`
   - `"auto_silence"` — `Auto Silence`
-  - `"both"` — `Both`
 
 ---
 
@@ -131,8 +135,10 @@ Right-click the **Hang Glider** tray icon:
 - **Wake Word** — Radio submenu with all 6 allowed wake words (hot-reloads Vosk grammar live).
 - **Stop Word** — Radio submenu with all 4 allowed stop words (hot-reloads live).
 - **Stop Mode** — Radio submenu (`Keyword Only`, `Auto Silence`, `Both`).
-- **Open Config** — Opens `config.json` in your default editor; saved edits are automatically validated and hot-reloaded within ~1.5 seconds without restarting.
+- **Voice Shortcut** — Radio submenu to choose `Ctrl + D` *(default)*, `Ctrl + Shift + Space`, or `None (Open Only)` when switching Skydive to voice mode.
+- **Open Config** — Opens the native **Hang Glider Settings** GUI (with an **Edit JSON...** button to edit raw `config.json` directly). Saved changes apply immediately without restarting.
 - **Start with Windows** — Toggles `hang-glider.lnk` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`.
+- **Restart as Administrator** — Relaunches `hang-glider` elevated via the official Windows UAC prompt so Windows UIPI allows voice shortcuts (`Ctrl + D`) and clean `WM_CLOSE` to reach elevated `Skydive.exe`. Shows `Running as Administrator` when already elevated.
 - **Exit** — Cleanly closes the audio stream and exits.
 
 ---
@@ -160,15 +166,20 @@ Stay quiet for ~5 seconds, speak normally for ~5 seconds, then press `Ctrl+C` to
 {
   "wake_word": "skydive",
   "stop_word": "stop sky",
-  "stop_mode": "keyword",
+  "stop_mode": "both",
+  "launch_mode": "executable",
+  "skydive_launch_target": "shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!Skydive",
   "activate_shortcut": ["ctrl", "shift", "space"],
-  "stop_shortcut": {
-    "key": "esc",
-    "presses": 2,
-    "interval_ms": 150
-  },
-  "initial_grace_seconds": 4.0,
-  "silence_timeout_seconds": 2.5,
+  "voice_toggle_shortcut": ["ctrl", "d"],
+  "voice_toggle_delay_ms": 1000,
+  "target_process_name": "ChatGPT.exe",
+  "skydive_process_name": "Skydive.exe",
+  "require_target_process": true,
+  "close_via_window": true,
+  "force_close_on_timeout": true,
+  "stop_shortcut": null,
+  "initial_grace_seconds": 7.0,
+  "silence_timeout_seconds": 7.0,
   "silence_rms_threshold": 350.0,
   "cooldown_seconds": 3.0,
   "max_listen_seconds": 0.0,
@@ -182,11 +193,20 @@ Stay quiet for ~5 seconds, speak normally for ~5 seconds, then press `Ctrl+C` to
 | --- | --- | --- | --- |
 | `wake_word` | `"skydive"` | `ALLOWED_WAKE_WORDS` | Active wake phrase; invalid values warn and fall back to `"skydive"`. |
 | `stop_word` | `"stop sky"` | `ALLOWED_STOP_WORDS` | Active stop phrase; invalid values warn and fall back to `"stop sky"`. |
-| `stop_mode` | `"keyword"` | `"keyword"`, `"auto_silence"`, `"both"` | How Skydive is stopped; invalid values warn and fall back to `"keyword"`. |
-| `activate_shortcut` | `["ctrl", "shift", "space"]` | Key list or `"ctrl+shift+space"` | Global shortcut sent on wake-word detection. |
-| `stop_shortcut` | `{"key": "esc", "presses": 2, "interval_ms": 150}` | `presses`: `1`–`5`, `interval_ms`: `10`–`5000` | Global key sequence sent to stop Skydive. |
-| `initial_grace_seconds` | `4.0` | `0.5`–`60.0` | Grace window before auto-stopping an accidental wake with no speech. |
-| `silence_timeout_seconds` | `2.5` | `0.3`–`120.0` | Continuous post-speech silence required before auto-stopping (`auto_silence`/`both`). |
+| `stop_mode` | `"both"` | `"keyword"`, `"auto_silence"`, `"both"` | How Skydive is closed; invalid values warn and fall back to `"both"`. |
+| `launch_mode` | `"executable"` | `"executable"`, `"shortcut"` | `"executable"` launches Skydive directly via `skydive_launch_target` (zero `Ctrl+Shift+Space` conflicts); `"shortcut"` uses `activate_shortcut`. |
+| `skydive_launch_target` | `"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!Skydive"` | AppsFolder URI, exe path, or `"auto"` | Official Windows Skydive entry launched in `"executable"` mode. |
+| `activate_shortcut` | `["ctrl", "shift", "space"]` | Key list or `"ctrl+shift+space"` | Used only when `launch_mode` is `"shortcut"`. |
+| `voice_toggle_shortcut` | `["ctrl", "d"]` | Key list, `"ctrl+d"`, or `null` | Shortcut sent after focusing `Skydive.exe` (or `ChatGPT.exe`) to enter voice mode. Set to `null` or `[]` to disable. |
+| `voice_toggle_delay_ms` | `1000` | `0`–`5000` | Delay in ms after Skydive window appears (on cold launch) before focusing and sending `voice_toggle_shortcut`. |
+| `target_process_name` | `"ChatGPT.exe"` | Executable name or `null` | Host Windows process allowed for focus/shortcut fallback guards. |
+| `skydive_process_name` | `"Skydive.exe"` | Executable name or `null` | Dedicated Skydive process used for window detection, focus, `WM_CLOSE`, process-only fallback close, and external-close auto-sync. |
+| `require_target_process` | `true` | `true` / `false` | In `"shortcut"` mode, skips sending shortcuts if `target_process_name` is not running. |
+| `close_via_window` | `true` | `true` / `false` | Sends graceful `WM_CLOSE` to `Skydive.exe` first when stopping. |
+| `force_close_on_timeout` | `true` | `true` / `false` | If `WM_CLOSE` does not exit `Skydive.exe` in 1.0 s, terminates **only** `Skydive.exe` (never `ChatGPT.exe`) with zero keyboard events. |
+| `stop_shortcut` | `null` | Key chord list/string, `null`, or legacy object | Optional keyboard close fallback (disabled by default in `"executable"` mode). |
+| `initial_grace_seconds` | `7.0` | `0.5`–`300.0` | Grace window before auto-closing an accidental wake with no speech. |
+| `silence_timeout_seconds` | `7.0` | `0.3`–`300.0` | Continuous post-speech silence required before auto-closing `Skydive.exe` (`auto_silence`/`both`). |
 | `silence_rms_threshold` | `350.0` | `10.0`–`32767.0` | 16-bit PCM RMS threshold separating speech from room noise. |
 | `cooldown_seconds` | `3.0` | `0.0`–`30.0` | Post-stop cooldown before accepting another wake word. |
 | `max_listen_seconds` | `0.0` | `0.0`–`600.0` | Optional hard safety cap in `LISTENING_COMMAND` (`0.0` disables). |
@@ -214,6 +234,8 @@ hang-glider/
 │   ├── vad.py               # Stdlib in-memory RMS & silence detector
 │   ├── audio_engine.py      # sounddevice capture, reconnect loop, and state machine
 │   ├── actions.py           # pynput shortcuts & winsound tones
+│   ├── win_guard.py         # Win32 process, UIPI/elevation, & foreground-window safety guards
+│   ├── settings_ui.py       # Native tkinter/ttk Settings GUI (lazy-imported)
 │   ├── startup.py           # Windows Startup folder (.lnk) toggle
 │   └── tray.py              # pystray System Tray menu & dynamic Pillow icons
 ├── tests/                   # Automated unittest suite
@@ -245,7 +267,8 @@ git push origin v1.0.0
 ## Troubleshooting
 
 - **Microphone unplugged or Bluetooth headset switched:** `hang-glider` catches stream disconnects/stalls, logs a warning to `app.log`, switches the tray icon to amber while reinitializing PortAudio every 2 seconds, and resumes automatically when an input device is available.
-- **Shortcut does not reach an elevated window:** Windows UIPI blocks standard processes from injecting keystrokes into Administrator windows. Run both ChatGPT and `hang-glider` as a standard user.
+- **Shortcut does not reach Skydive (`Windows UIPI is blocking ...` in `app.log`):** On Windows 11, `Skydive.exe` runs with elevated integrity (`High Integrity / UIAccess`), so Windows UIPI silently drops `SendInput` from standard (Medium-IL) apps. Right-click the **Hang Glider** tray icon → **Restart as Administrator** (or click **Restart as Admin** inside **Open Config**) and accept the Windows UAC prompt.
+- **Skydive opens in typing mode showing `"Paused · ... left [ Continue ]"`:** That prompt comes from OpenAI's Skydive free-trial pause notice. Click **Continue** once so Skydive resumes voice activation.
 - **Diagnostics:** Check `app.log` next to `hang-glider.exe` (or in the repository root) for config validation warnings, microphone selection, state transitions, and reconnect logs.
 
 ---

@@ -26,7 +26,9 @@ from src.constants import (
     DEFAULT_STOP_MODE,
     DEFAULT_STOP_WORD,
     DEFAULT_WAKE_WORD,
+    VOICE_SHORTCUT_PRESETS,
 )
+from src.win_guard import is_uipi_blocked
 from src.model_downloader import ModelDownloadError, _safe_extract_zip, is_model_ready
 from src.recognizer import (
     KeywordRecognizer,
@@ -93,12 +95,16 @@ class FakeActions:
 
     def __init__(self) -> None:
         self.activations: list[tuple[str, ...]] = []
+        self.voice_toggles: list[tuple[str, ...]] = []
         self.stops: list[StopShortcutConfig] = []
         self.start_tones: list[bool] = []
         self.stop_tones: list[bool] = []
 
     def send_activate_shortcut(self, keys: tuple[str, ...]) -> None:
         self.activations.append(keys)
+
+    def send_voice_toggle_shortcut(self, keys: tuple[str, ...]) -> None:
+        self.voice_toggles.append(keys)
 
     def send_stop_shortcut(self, stop_cfg: StopShortcutConfig) -> None:
         self.stops.append(stop_cfg)
@@ -151,8 +157,8 @@ class TestConfigValidation(unittest.TestCase):
             )
         self.assertEqual(cfg.wake_word, DEFAULT_WAKE_WORD)
         self.assertEqual(cfg.stop_word, DEFAULT_STOP_WORD)
-        self.assertEqual(cfg.initial_grace_seconds, 4.0)
-        self.assertEqual(cfg.silence_timeout_seconds, 2.5)
+        self.assertEqual(cfg.initial_grace_seconds, 7.0)
+        self.assertEqual(cfg.silence_timeout_seconds, 7.0)
         self.assertEqual(cfg.silence_rms_threshold, 350.0)
         self.assertEqual(cfg.cooldown_seconds, 3.0)
         self.assertEqual(cfg.stop_shortcut, StopShortcutConfig("esc", 2, 150))
@@ -161,12 +167,99 @@ class TestConfigValidation(unittest.TestCase):
         cfg = validate_config_dict({"activate_shortcut": "Ctrl + Shift + Space"})
         self.assertEqual(cfg.activate_shortcut, ("ctrl", "shift", "space"))
 
-    def test_silence_timeout_supports_longer_idle_windows_up_to_120s(self) -> None:
-        cfg = validate_config_dict({"silence_timeout_seconds": 60.0})
-        self.assertEqual(cfg.silence_timeout_seconds, 60.0)
+    def test_silence_timeout_supports_longer_idle_windows_up_to_300s(self) -> None:
+        cfg = validate_config_dict({"silence_timeout_seconds": 180.0})
+        self.assertEqual(cfg.silence_timeout_seconds, 180.0)
         with self.assertLogs("src.config", level="WARNING"):
-            fallback_cfg = validate_config_dict({"silence_timeout_seconds": 150.0})
-        self.assertEqual(fallback_cfg.silence_timeout_seconds, 2.5)
+            fallback_cfg = validate_config_dict({"silence_timeout_seconds": 400.0})
+        self.assertEqual(fallback_cfg.silence_timeout_seconds, 7.0)
+
+    def test_voice_toggle_and_target_process_validation(self) -> None:
+        # Default values
+        default_cfg = validate_config_dict({})
+        self.assertEqual(default_cfg.stop_mode, "both")
+        self.assertEqual(default_cfg.launch_mode, "executable")
+        self.assertEqual(
+            default_cfg.skydive_launch_target,
+            r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!Skydive",
+        )
+        self.assertEqual(default_cfg.initial_grace_seconds, 7.0)
+        self.assertEqual(default_cfg.silence_timeout_seconds, 7.0)
+        self.assertEqual(default_cfg.voice_toggle_shortcut, ("ctrl", "d"))
+        self.assertEqual(default_cfg.voice_toggle_delay_ms, 1000)
+        self.assertEqual(default_cfg.target_process_name, "ChatGPT.exe")
+        self.assertEqual(default_cfg.skydive_process_name, "Skydive.exe")
+        self.assertTrue(default_cfg.require_target_process)
+        self.assertTrue(default_cfg.close_via_window)
+        self.assertTrue(default_cfg.force_close_on_timeout)
+        self.assertEqual(default_cfg.stop_shortcut, ())
+
+        # String form
+        str_cfg = validate_config_dict(
+            {
+                "launch_mode": "shortcut",
+                "voice_toggle_shortcut": "Ctrl + D",
+                "stop_shortcut": "Ctrl + Shift + Space",
+            }
+        )
+        self.assertEqual(str_cfg.launch_mode, "shortcut")
+        self.assertEqual(str_cfg.voice_toggle_shortcut, ("ctrl", "d"))
+        self.assertEqual(str_cfg.stop_shortcut, ("ctrl", "shift", "space"))
+
+        # Explicit disable via null or empty list
+        self.assertEqual(
+            validate_config_dict({"voice_toggle_shortcut": None}).voice_toggle_shortcut,
+            (),
+        )
+        self.assertEqual(
+            validate_config_dict({"voice_toggle_shortcut": []}).voice_toggle_shortcut,
+            (),
+        )
+        self.assertEqual(
+            validate_config_dict({"stop_shortcut": None}).stop_shortcut,
+            (),
+        )
+        self.assertEqual(
+            validate_config_dict({"stop_shortcut": []}).stop_shortcut,
+            (),
+        )
+        self.assertIsNone(
+            validate_config_dict({"target_process_name": None}).target_process_name
+        )
+        self.assertIsNone(
+            validate_config_dict({"skydive_process_name": None}).skydive_process_name
+        )
+
+        # Invalid types warn and fall back to defaults
+        with self.assertLogs("src.config", level="WARNING") as cm:
+            bad_cfg = validate_config_dict(
+                {
+                    "launch_mode": "magic",
+                    "skydive_launch_target": "",
+                    "voice_toggle_shortcut": 123,
+                    "voice_toggle_delay_ms": 9000,
+                    "target_process_name": 999,
+                    "skydive_process_name": 888,
+                    "require_target_process": "yes",
+                    "close_via_window": "no",
+                    "force_close_on_timeout": "maybe",
+                    "stop_shortcut": 42,
+                }
+            )
+        self.assertEqual(bad_cfg.launch_mode, "executable")
+        self.assertEqual(
+            bad_cfg.skydive_launch_target,
+            r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!Skydive",
+        )
+        self.assertEqual(bad_cfg.voice_toggle_shortcut, ("ctrl", "d"))
+        self.assertEqual(bad_cfg.voice_toggle_delay_ms, 1000)
+        self.assertEqual(bad_cfg.target_process_name, "ChatGPT.exe")
+        self.assertEqual(bad_cfg.skydive_process_name, "Skydive.exe")
+        self.assertTrue(bad_cfg.require_target_process)
+        self.assertTrue(bad_cfg.close_via_window)
+        self.assertTrue(bad_cfg.force_close_on_timeout)
+        self.assertEqual(bad_cfg.stop_shortcut, ("ctrl", "shift", "space"))
+        self.assertGreaterEqual(len(cm.output), 10)
 
     def test_config_manager_enforces_allowlist_and_hot_reloads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -351,21 +444,83 @@ class TestRecognizer(unittest.TestCase):
 
 class TestAudioEngineStateMachine(unittest.TestCase):
     def _build_engine(
-        self, stop_mode: str = "both", cooldown_seconds: float = 3.0
-    ) -> tuple[AudioEngine, FakeActions, list[FakeKaldiRecognizer], list[EngineState]]:
+        self,
+        stop_mode: str = "both",
+        launch_mode: str = "executable",
+        cooldown_seconds: float = 3.0,
+        target_running: bool = True,
+        skydive_running_seq: list[bool] | None = None,
+        foreground_process: str | None = "Skydive.exe",
+        focus_sets_fg: bool = True,
+        launch_ok: bool = True,
+        wm_close_count: int = 1,
+        wm_close_exits: bool = False,
+        terminate_count: int = 1,
+        force_close_on_timeout: bool = True,
+        stop_shortcut: tuple[str, ...] | StopShortcutConfig = (),
+        initial_grace_seconds: float = 7.0,
+        silence_timeout_seconds: float = 7.0,
+        uipi_blocked: bool = False,
+    ) -> tuple[AudioEngine, FakeActions, list[FakeKaldiRecognizer], list[EngineState], dict[str, Any]]:
         created: list[FakeKaldiRecognizer] = []
+        spy: dict[str, Any] = {
+            "fg": foreground_process,
+            "skydive_running": True if skydive_running_seq is None else skydive_running_seq[0],
+            "launch_calls": [],
+            "terminate_calls": [],
+            "close_calls": [],
+            "focus_calls": [],
+            "uipi_events": [],
+        }
+        seq_iter = iter(skydive_running_seq or [])
 
         def factory(sample_rate: int, grammar_json: str) -> FakeKaldiRecognizer:
             rec = FakeKaldiRecognizer(sample_rate, grammar_json)
             created.append(rec)
             return rec
 
+        def is_running(proc_name: str) -> bool:
+            if proc_name.lower() == "skydive.exe":
+                if skydive_running_seq is not None:
+                    try:
+                        spy["skydive_running"] = next(seq_iter)
+                    except StopIteration:
+                        pass
+                return bool(spy["skydive_running"])
+            return target_running
+
+        def focus_win(proc_name: str, hwnd: int | None) -> bool:
+            spy["focus_calls"].append((proc_name, hwnd))
+            if focus_sets_fg:
+                spy["fg"] = proc_name
+                return True
+            return False
+
+        def close_wins(proc_name: str) -> int:
+            spy["close_calls"].append(proc_name)
+            return wm_close_count
+
+        def launch_fn(target: str) -> bool:
+            spy["launch_calls"].append(target)
+            return launch_ok
+
+        def terminate_fn(proc_name: str) -> int:
+            spy["terminate_calls"].append(proc_name)
+            spy["skydive_running"] = False
+            return terminate_count
+
+        def wait_exit(_proc_name: str, _timeout: float) -> bool:
+            return wm_close_exits or bool(spy["terminate_calls"])
+
         cfg = AppConfig(
             wake_word="skydive",
             stop_word="stop sky",
             stop_mode=stop_mode,
-            initial_grace_seconds=4.0,
-            silence_timeout_seconds=2.5,
+            launch_mode=launch_mode,
+            force_close_on_timeout=force_close_on_timeout,
+            stop_shortcut=stop_shortcut,
+            initial_grace_seconds=initial_grace_seconds,
+            silence_timeout_seconds=silence_timeout_seconds,
             silence_rms_threshold=350.0,
             cooldown_seconds=cooldown_seconds,
         )
@@ -382,45 +537,237 @@ class TestAudioEngineStateMachine(unittest.TestCase):
             recognizer=recognizer,
             actions=actions,
             on_state_change=lambda st, _: states.append(st),
+            is_process_running_fn=is_running,
+            wait_for_foreground_fn=lambda _, __: focus_sets_fg,
+            get_foreground_fn=lambda: spy["fg"],
+            wait_for_process_window_fn=lambda _, __: 0x1234,
+            focus_process_window_fn=focus_win,
+            close_process_windows_fn=close_wins,
+            wait_for_process_exit_fn=wait_exit,
+            launch_skydive_fn=launch_fn,
+            terminate_process_fn=terminate_fn,
+            is_uipi_blocked_fn=lambda _: uipi_blocked,
+            on_uipi_blocked=lambda proc: spy["uipi_events"].append(proc),
+            sleep_fn=lambda _: None,
         )
-        return engine, actions, created, states
+        return engine, actions, created, states, spy
+
+    def test_executable_mode_launches_directly_even_without_chatgpt_running(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            launch_mode="executable",
+            target_running=False,
+            skydive_running_seq=[False],
+            foreground_process="Skydive.exe",
+        )
+        created[0].push(True, "skydive")
+        engine.process_audio_frame(make_pcm_frame(50), now=10.0)
+
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+        self.assertEqual(
+            spy["launch_calls"],
+            [r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!Skydive"],
+        )
+        self.assertEqual(actions.activations, [])
+        self.assertEqual(actions.voice_toggles, [("ctrl", "d")])
+
+    def test_executable_launch_failure_stays_idle_with_zero_shortcuts(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            launch_mode="executable",
+            skydive_running_seq=[False],
+            launch_ok=False,
+        )
+        created[0].push(True, "skydive")
+        with self.assertLogs("src.audio_engine", level="ERROR"):
+            engine.process_audio_frame(make_pcm_frame(50), now=10.0)
+
+        self.assertEqual(engine.state, EngineState.IDLE)
+        self.assertEqual(len(spy["launch_calls"]), 1)
+        self.assertEqual(actions.activations, [])
+        self.assertEqual(actions.voice_toggles, [])
+
+    def test_wake_ignored_in_shortcut_mode_when_target_process_not_running(self) -> None:
+        engine, actions, created, _, _ = self._build_engine(
+            launch_mode="shortcut", target_running=False
+        )
+        wake_rec = created[0]
+        quiet = make_pcm_frame(50)
+
+        wake_rec.push(True, "skydive")
+        with self.assertLogs("src.audio_engine", level="WARNING"):
+            engine.process_audio_frame(quiet, now=10.0)
+
+        self.assertEqual(engine.state, EngineState.IDLE)
+        self.assertEqual(actions.activations, [])
+        self.assertEqual(actions.voice_toggles, [])
+        self.assertEqual(actions.start_tones, [])
+
+    def test_activation_skips_open_shortcut_if_skydive_already_open_and_focuses_for_ctrl_d(self) -> None:
+        # Already open -> skips launch/shortcut, focuses Skydive.exe from explorer.exe, sends Ctrl+D
+        engine, actions, created, _, spy = self._build_engine(
+            launch_mode="executable",
+            target_running=True,
+            skydive_running_seq=[True],
+            foreground_process="explorer.exe",
+            focus_sets_fg=True,
+        )
+        created[0].push(True, "skydive")
+        engine.process_audio_frame(make_pcm_frame(50), now=10.0)
+        self.assertEqual(spy["launch_calls"], [])
+        self.assertEqual(actions.activations, [])
+        self.assertEqual(spy["focus_calls"], [("Skydive.exe", 0x1234)])
+        self.assertEqual(actions.voice_toggles, [("ctrl", "d")])
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+
+    def test_voice_toggle_sent_only_when_skydive_or_chatgpt_is_foreground(self) -> None:
+        # Case 1: Skydive.exe closed initially (shortcut mode) -> sends Ctrl+Shift+Space & Ctrl+D
+        engine, actions, created, _, _ = self._build_engine(
+            launch_mode="shortcut",
+            target_running=True,
+            skydive_running_seq=[False],
+            foreground_process="Skydive.exe",
+            focus_sets_fg=True,
+        )
+        created[0].push(True, "skydive")
+        engine.process_audio_frame(make_pcm_frame(50), now=10.0)
+        self.assertEqual(actions.activations, [("ctrl", "shift", "space")])
+        self.assertEqual(actions.voice_toggles, [("ctrl", "d")])
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+
+        # Case 2: Unrelated app (chrome.exe) refuses to yield focus -> Ctrl+D skipped!
+        engine2, actions2, created2, _, _ = self._build_engine(
+            launch_mode="executable",
+            target_running=True,
+            skydive_running_seq=[False],
+            foreground_process="chrome.exe",
+            focus_sets_fg=False,
+        )
+        created2[0].push(True, "skydive")
+        with self.assertLogs("src.audio_engine", level="WARNING"):
+            engine2.process_audio_frame(make_pcm_frame(50), now=10.0)
+        self.assertEqual(actions2.activations, [])
+        self.assertEqual(actions2.voice_toggles, [])
+        self.assertEqual(engine2.state, EngineState.LISTENING_COMMAND)
+
+    def test_stop_closes_via_wm_close_and_skips_fallbacks(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            stop_mode="keyword",
+            skydive_running_seq=[False, True],
+            wm_close_count=2,
+            wm_close_exits=True,
+        )
+        created[0].push(True, "skydive")
+        engine.process_audio_frame(make_pcm_frame(50), now=1.0)
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+
+        created[1].push(True, "stop sky")
+        engine.process_audio_frame(make_pcm_frame(50), now=2.0)
+        self.assertEqual(engine.state, EngineState.IDLE)
+        self.assertEqual(spy["close_calls"], ["Skydive.exe"])
+        self.assertEqual(spy["terminate_calls"], [])
+        self.assertEqual(actions.stops, [])
+        self.assertEqual(actions.stop_tones, [True])
+
+    def test_stop_terminates_only_skydive_if_wm_close_times_out_no_shortcuts(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            stop_mode="keyword",
+            skydive_running_seq=[False, True],
+            wm_close_count=1,
+            wm_close_exits=False,
+            force_close_on_timeout=True,
+            stop_shortcut=("ctrl", "shift", "space"),
+        )
+        created[0].push(True, "skydive")
+        engine.process_audio_frame(make_pcm_frame(50), now=1.0)
+
+        created[1].push(True, "stop sky")
+        engine.process_audio_frame(make_pcm_frame(50), now=2.0)
+        self.assertEqual(engine.state, EngineState.IDLE)
+        self.assertEqual(spy["close_calls"], ["Skydive.exe"])
+        self.assertEqual(spy["terminate_calls"], ["Skydive.exe"])
+        self.assertEqual(actions.stops, [])
+        self.assertEqual(actions.stop_tones, [True])
+
+    def test_stop_falls_back_to_close_shortcut_when_force_close_disabled(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            stop_mode="keyword",
+            launch_mode="shortcut",
+            skydive_running_seq=[False, True],
+            wm_close_count=1,
+            wm_close_exits=False,
+            force_close_on_timeout=False,
+            stop_shortcut=("ctrl", "shift", "space"),
+        )
+        created[0].push(True, "skydive")
+        engine.process_audio_frame(make_pcm_frame(50), now=1.0)
+
+        created[1].push(True, "stop sky")
+        engine.process_audio_frame(make_pcm_frame(50), now=2.0)
+        self.assertEqual(engine.state, EngineState.IDLE)
+        self.assertEqual(spy["close_calls"], ["Skydive.exe"])
+        self.assertEqual(spy["terminate_calls"], [])
+        self.assertEqual(actions.stops, [("ctrl", "shift", "space")])
+        self.assertEqual(actions.stop_tones, [True])
+
+    def test_external_skydive_close_returns_to_idle_without_shortcuts(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            stop_mode="keyword",
+            skydive_running_seq=[False],
+        )
+        created[0].push(True, "skydive")
+        engine.process_audio_frame(make_pcm_frame(50), now=1.0)
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+
+        # User closes Skydive manually; poll after >= 2.5 s returns to IDLE cleanly
+        spy["skydive_running"] = False
+        engine.process_audio_frame(make_pcm_frame(50), now=4.0)
+        self.assertEqual(engine.state, EngineState.IDLE)
+        self.assertEqual(actions.stops, [])
+        self.assertEqual(spy["close_calls"], [])
 
     def test_wake_to_stop_keyword_and_cooldown(self) -> None:
-        engine, actions, created, states = self._build_engine(
-            stop_mode="keyword", cooldown_seconds=3.0
+        engine, actions, created, states, spy = self._build_engine(
+            stop_mode="keyword",
+            launch_mode="executable",
+            cooldown_seconds=3.0,
+            skydive_running_seq=[False],
+            wm_close_exits=False,
         )
         wake_rec, stop_rec = created[0], created[1]
         quiet = make_pcm_frame(50)
 
-        # Wake detected at t=10.0 -> sends Ctrl+Shift+Space & enters LISTENING_COMMAND
+        # Wake detected at t=10.0 -> launches Skydive directly & enters LISTENING_COMMAND
         wake_rec.push(True, "skydive")
         engine.process_audio_frame(quiet, now=10.0)
         self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
-        self.assertEqual(actions.activations, [("ctrl", "shift", "space")])
+        self.assertEqual(len(spy["launch_calls"]), 1)
+        self.assertEqual(actions.activations, [])
         self.assertEqual(actions.start_tones, [True])
 
-        # In keyword-only mode, long silence (20 s) must NOT stop
+        # Mark Skydive as running so external-close detector stays active
+        spy["skydive_running"] = True
+        # In keyword-only mode, long silence (20 s) must NOT close
         engine.process_audio_frame(quiet, now=30.0)
         self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
 
-        # Stop keyword detected at t=31.0 -> sends double Esc & enters IDLE with 3 s cooldown
+        # Stop keyword detected at t=31.0 -> closes Skydive & enters IDLE with 3 s cooldown
         stop_rec.push(True, "[unk] stop sky")
         engine.process_audio_frame(quiet, now=31.0)
         self.assertEqual(engine.state, EngineState.IDLE)
-        self.assertEqual(actions.stops, [StopShortcutConfig("esc", 2, 150)])
+        self.assertEqual(spy["close_calls"], ["Skydive.exe"])
+        self.assertEqual(spy["terminate_calls"], ["Skydive.exe"])
         self.assertEqual(actions.stop_tones, [True])
 
         # Wake during cooldown (t=32.5 < 34.0) must be ignored
         wake_rec.push(True, "skydive")
         engine.process_audio_frame(quiet, now=32.5)
         self.assertEqual(engine.state, EngineState.IDLE)
-        self.assertEqual(len(actions.activations), 1)
+        self.assertEqual(len(spy["launch_calls"]), 1)
 
         # Wake after cooldown (t=34.1 >= 34.0) succeeds
         wake_rec.push(True, "skydive")
         engine.process_audio_frame(quiet, now=34.1)
         self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
-        self.assertEqual(len(actions.activations), 2)
+        self.assertEqual(len(spy["launch_calls"]), 2)
         self.assertEqual(
             states,
             [
@@ -430,8 +777,12 @@ class TestAudioEngineStateMachine(unittest.TestCase):
             ],
         )
 
-    def test_auto_silence_mode_ignores_stop_word_and_stops_on_silence(self) -> None:
-        engine, actions, created, _ = self._build_engine(stop_mode="auto_silence")
+    def test_auto_silence_mode_ignores_stop_word_and_closes_after_7s_silence(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            stop_mode="auto_silence",
+            skydive_running_seq=[False],
+            wm_close_exits=True,
+        )
         wake_rec, stop_rec = created[0], created[1]
         quiet = make_pcm_frame(60)
         loud = make_pcm_frame(900)
@@ -439,6 +790,7 @@ class TestAudioEngineStateMachine(unittest.TestCase):
         wake_rec.push(True, "skydive")
         engine.process_audio_frame(quiet, now=0.0)
         self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+        spy["skydive_running"] = True
 
         # Stop word in auto_silence mode is ignored
         stop_rec.push(True, "stop sky")
@@ -447,15 +799,21 @@ class TestAudioEngineStateMachine(unittest.TestCase):
 
         # Speech sustained >= 150 ms
         engine.process_audio_frame(loud, now=0.70)
-        # Silence begins at t=1.00, ends at t=3.50 (2.5 s) -> stops Skydive
+        # Silence begins at t=1.00, must remain open at t=7.90 (6.9 s), close at t=8.00 (7.0 s)
         engine.process_audio_frame(quiet, now=1.00)
         self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
-        engine.process_audio_frame(quiet, now=3.50)
+        engine.process_audio_frame(quiet, now=7.90)
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+        engine.process_audio_frame(quiet, now=8.00)
         self.assertEqual(engine.state, EngineState.IDLE)
-        self.assertEqual(len(actions.stops), 1)
+        self.assertEqual(spy["close_calls"], ["Skydive.exe"])
 
     def test_both_mode_allows_early_keyword_stop_and_pause_resume(self) -> None:
-        engine, actions, created, _ = self._build_engine(stop_mode="both")
+        engine, actions, created, _, spy = self._build_engine(
+            stop_mode="both",
+            skydive_running_seq=[False],
+            wm_close_exits=True,
+        )
         wake_rec, stop_rec = created[0], created[1]
         quiet = make_pcm_frame(50)
 
@@ -472,12 +830,44 @@ class TestAudioEngineStateMachine(unittest.TestCase):
         wake_rec.push(True, "skydive")
         engine.process_audio_frame(quiet, now=2.0)
         self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+        spy["skydive_running"] = True
 
-        # Early stop via keyword before grace/silence expires
+        # Early stop via keyword before 7 s grace/silence expires
         stop_rec.push(True, "stop sky")
         engine.process_audio_frame(quiet, now=2.8)
         self.assertEqual(engine.state, EngineState.IDLE)
-        self.assertEqual(len(actions.stops), 1)
+        self.assertEqual(spy["close_calls"], ["Skydive.exe"])
+
+    def test_uipi_blocked_warns_and_notifies_once_while_continuing(self) -> None:
+        engine, actions, created, _, spy = self._build_engine(
+            launch_mode="executable",
+            skydive_running_seq=[False],
+            foreground_process="Skydive.exe",
+            uipi_blocked=True,
+            wm_close_exits=True,
+        )
+        wake_rec, stop_rec = created[0], created[1]
+        quiet = make_pcm_frame(50)
+
+        # First activation logs WARNING and triggers on_uipi_blocked once
+        wake_rec.push(True, "skydive")
+        with self.assertLogs("src.audio_engine", level="WARNING") as cm:
+            engine.process_audio_frame(quiet, now=10.0)
+        self.assertTrue(any("UIPI" in line for line in cm.output))
+        self.assertEqual(spy["uipi_events"], ["Skydive.exe"])
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
+        self.assertEqual(actions.voice_toggles, [("ctrl", "d")])
+
+        # Stop and re-trigger after cooldown -> logs again, callback deduplicated
+        stop_rec.push(True, "stop sky")
+        engine.process_audio_frame(quiet, now=11.0)
+        self.assertEqual(engine.state, EngineState.IDLE)
+
+        wake_rec.push(True, "skydive")
+        with self.assertLogs("src.audio_engine", level="WARNING"):
+            engine.process_audio_frame(quiet, now=15.0)
+        self.assertEqual(spy["uipi_events"], ["Skydive.exe"])
+        self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
 
 
 class TestModelDownloader(unittest.TestCase):
@@ -501,6 +891,213 @@ class TestModelDownloader(unittest.TestCase):
             extract_dir.mkdir()
             with self.assertRaises(ModelDownloadError):
                 _safe_extract_zip(bad_zip, extract_dir)
+
+
+class TestTrayHelpers(unittest.TestCase):
+    def test_is_valid_json_editor(self) -> None:
+        from src.tray import _is_valid_json_editor
+
+        self.assertFalse(_is_valid_json_editor(None))
+        self.assertFalse(_is_valid_json_editor(""))
+        self.assertFalse(_is_valid_json_editor(r"C:\WINDOWS\system32\OpenWith.exe"))
+        self.assertFalse(
+            _is_valid_json_editor(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        )
+        self.assertFalse(
+            _is_valid_json_editor(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+            )
+        )
+        self.assertTrue(
+            _is_valid_json_editor(
+                r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+            )
+        )
+        self.assertTrue(
+            _is_valid_json_editor(r"C:\Program Files\Notepad++\notepad++.exe")
+        )
+
+    def test_voice_shortcut_presets_include_expected_chords(self) -> None:
+        chords = {keys for _label, keys in VOICE_SHORTCUT_PRESETS}
+        self.assertIn(("ctrl", "d"), chords)
+        self.assertIn(("ctrl", "shift", "space"), chords)
+        self.assertIn((), chords)
+
+    def test_set_voice_toggle_shortcut_persists_and_notifies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            mgr = ConfigManager(path=cfg_path)
+            seen: list[tuple[str, ...]] = []
+            mgr.add_listener(lambda cfg: seen.append(cfg.voice_toggle_shortcut))
+
+            mgr.set_voice_toggle_shortcut(("ctrl", "shift", "space"))
+            self.assertEqual(mgr.get().voice_toggle_shortcut, ("ctrl", "shift", "space"))
+            self.assertEqual(
+                load_config(cfg_path, create_if_missing=False).voice_toggle_shortcut,
+                ("ctrl", "shift", "space"),
+            )
+
+            mgr.set_voice_toggle_shortcut(("ctrl", "d"))
+            mgr.set_voice_toggle_shortcut(())
+            self.assertEqual(
+                seen,
+                [("ctrl", "shift", "space"), ("ctrl", "d"), ()],
+            )
+            self.assertEqual(
+                load_config(cfg_path, create_if_missing=False).voice_toggle_shortcut,
+                (),
+            )
+
+    def test_is_uipi_blocked_compares_integrity_levels(self) -> None:
+        self.assertTrue(
+            is_uipi_blocked(
+                "Skydive.exe",
+                current_il_fn=lambda: 0x2000,
+                target_il_fn=lambda _: 0x3000,
+            )
+        )
+        self.assertFalse(
+            is_uipi_blocked(
+                "Skydive.exe",
+                current_il_fn=lambda: 0x3000,
+                target_il_fn=lambda _: 0x3000,
+            )
+        )
+        self.assertFalse(
+            is_uipi_blocked(
+                "Skydive.exe",
+                current_il_fn=lambda: None,
+                target_il_fn=lambda _: 0x3000,
+            )
+        )
+        self.assertFalse(
+            is_uipi_blocked(
+                "Skydive.exe",
+                current_il_fn=lambda: 0x2000,
+                target_il_fn=lambda _: None,
+            )
+        )
+
+    def test_update_config_merges_validates_persists_and_notifies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            mgr = ConfigManager(path=cfg_path)
+            notified: list[AppConfig] = []
+            mgr.add_listener(lambda cfg: notified.append(cfg))
+
+            with self.assertLogs("src.config", level="WARNING"):
+                updated = mgr.update_config(
+                    {
+                        "wake_word": "unauthorized_word",
+                        "stop_word": "cancel",
+                        "stop_mode": "auto_silence",
+                        "silence_timeout_seconds": 12.5,
+                        "voice_toggle_shortcut": ["ctrl", "shift", "space"],
+                        "sound_feedback": False,
+                    }
+                )
+
+            self.assertEqual(updated.wake_word, DEFAULT_WAKE_WORD)
+            self.assertEqual(updated.stop_word, "cancel")
+            self.assertEqual(updated.stop_mode, "auto_silence")
+            self.assertEqual(updated.silence_timeout_seconds, 12.5)
+            self.assertEqual(
+                updated.voice_toggle_shortcut, ("ctrl", "shift", "space")
+            )
+            self.assertFalse(updated.sound_feedback)
+            self.assertEqual(len(notified), 1)
+
+            reloaded = load_config(cfg_path, create_if_missing=False)
+            self.assertEqual(reloaded, updated)
+
+    def test_settings_ui_imports_headless_and_parses_form(self) -> None:
+        import sys
+
+        from src.settings_ui import format_shortcut_label, parse_settings_form
+
+        self.assertNotIn("tkinter", sys.modules)
+        self.assertEqual(format_shortcut_label(("ctrl", "d")), "Ctrl + D")
+        self.assertEqual(
+            format_shortcut_label(("ctrl", "shift", "space")), "Ctrl + Shift + Space"
+        )
+        self.assertEqual(format_shortcut_label(()), "None (Open Only)")
+        self.assertEqual(format_shortcut_label(("alt", "f9")), "Alt + F9")
+
+        valid = parse_settings_form(
+            wake_word="jarvis",
+            stop_word="stop listening",
+            stop_mode_label="Both",
+            voice_shortcut_label="Ctrl + Shift + Space",
+            voice_toggle_delay_ms="1500",
+            launch_mode_label="Direct Executable (Recommended)",
+            silence_timeout_seconds="10.0",
+            initial_grace_seconds="8.5",
+            silence_rms_threshold="400",
+            cooldown_seconds="2.5",
+            audio_device=1,
+            sound_feedback=True,
+        )
+        self.assertEqual(valid["wake_word"], "jarvis")
+        self.assertEqual(valid["stop_word"], "stop listening")
+        self.assertEqual(valid["stop_mode"], "both")
+        self.assertEqual(valid["voice_toggle_shortcut"], ["ctrl", "shift", "space"])
+        self.assertEqual(valid["voice_toggle_delay_ms"], 1500)
+        self.assertEqual(valid["launch_mode"], "executable")
+        self.assertEqual(valid["silence_timeout_seconds"], 10.0)
+        self.assertEqual(valid["initial_grace_seconds"], 8.5)
+        self.assertEqual(valid["silence_rms_threshold"], 400.0)
+        self.assertEqual(valid["cooldown_seconds"], 2.5)
+        self.assertEqual(valid["audio_device"], 1)
+        self.assertTrue(valid["sound_feedback"])
+
+        disabled = parse_settings_form(
+            wake_word="skydive",
+            stop_word="stop sky",
+            stop_mode_label="Auto Silence",
+            voice_shortcut_label="None (Open Only)",
+            voice_toggle_delay_ms="0",
+            launch_mode_label="Global Shortcut",
+            silence_timeout_seconds="7",
+            initial_grace_seconds="7",
+            silence_rms_threshold="350",
+            cooldown_seconds="3",
+            audio_device=None,
+            sound_feedback=False,
+        )
+        self.assertIsNone(disabled["voice_toggle_shortcut"])
+        self.assertEqual(disabled["launch_mode"], "shortcut")
+
+        with self.assertRaises(ValueError):
+            parse_settings_form(
+                wake_word="skydive",
+                stop_word="stop sky",
+                stop_mode_label="Both",
+                voice_shortcut_label="Ctrl + D",
+                voice_toggle_delay_ms="abc",
+                launch_mode_label="Direct Executable (Recommended)",
+                silence_timeout_seconds="7",
+                initial_grace_seconds="7",
+                silence_rms_threshold="350",
+                cooldown_seconds="3",
+                audio_device=None,
+                sound_feedback=True,
+            )
+
+        with self.assertRaises(ValueError):
+            parse_settings_form(
+                wake_word="skydive",
+                stop_word="stop sky",
+                stop_mode_label="Both",
+                voice_shortcut_label="Ctrl + D",
+                voice_toggle_delay_ms="1200",
+                launch_mode_label="Direct Executable (Recommended)",
+                silence_timeout_seconds="999",
+                initial_grace_seconds="7",
+                silence_rms_threshold="350",
+                cooldown_seconds="3",
+                audio_device=None,
+                sound_feedback=True,
+            )
 
 
 if __name__ == "__main__":

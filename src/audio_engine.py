@@ -15,10 +15,25 @@ from src.constants import (
     AUDIO_FRAME_DURATION_SECONDS,
     MIC_OPEN_SETTLE_SECONDS,
     MIC_RECONNECT_INTERVAL_SECONDS,
+    SKYDIVE_CLOSE_WAIT_SECONDS,
+    SKYDIVE_LAUNCH_TIMEOUT_SECONDS,
+    SKYDIVE_POLL_ALIVE_INTERVAL_SECONDS,
     STREAM_STALL_TIMEOUT_SECONDS,
 )
 from src.recognizer import KeywordRecognizer
 from src.vad import SilenceDetector, calculate_rms
+from src.win_guard import (
+    close_process_windows,
+    focus_process_window,
+    get_foreground_process_name,
+    is_process_running,
+    is_uipi_blocked,
+    launch_skydive_target,
+    terminate_process,
+    wait_for_foreground_process,
+    wait_for_process_exit,
+    wait_for_process_window,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +105,18 @@ class AudioEngine:
         actions: ActionDispatcher | None = None,
         on_state_change: StateChangeCallback | None = None,
         clock: Callable[[], float] = time.monotonic,
+        is_process_running_fn: Callable[[str], bool] = is_process_running,
+        wait_for_foreground_fn: Callable[[str, float], bool] = wait_for_foreground_process,
+        get_foreground_fn: Callable[[], str | None] = get_foreground_process_name,
+        wait_for_process_window_fn: Callable[[str, float], int | None] = wait_for_process_window,
+        focus_process_window_fn: Callable[[str, int | None], bool] = focus_process_window,
+        close_process_windows_fn: Callable[[str], int] = close_process_windows,
+        wait_for_process_exit_fn: Callable[[str, float], bool] = wait_for_process_exit,
+        launch_skydive_fn: Callable[[str], bool] = launch_skydive_target,
+        terminate_process_fn: Callable[[str], int] = terminate_process,
+        is_uipi_blocked_fn: Callable[[str], bool] = is_uipi_blocked,
+        on_uipi_blocked: Callable[[str], None] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._lock = threading.RLock()
         self._config = config
@@ -97,6 +124,19 @@ class AudioEngine:
         self._actions = actions or ActionDispatcher()
         self._on_state_change = on_state_change
         self._clock = clock
+        self._is_process_running = is_process_running_fn
+        self._wait_for_foreground = wait_for_foreground_fn
+        self._get_foreground = get_foreground_fn
+        self._wait_for_process_window = wait_for_process_window_fn
+        self._focus_process_window = focus_process_window_fn
+        self._close_process_windows = close_process_windows_fn
+        self._wait_for_process_exit = wait_for_process_exit_fn
+        self._launch_skydive = launch_skydive_fn
+        self._terminate_process = terminate_process_fn
+        self._is_uipi_blocked = is_uipi_blocked_fn
+        self._on_uipi_blocked = on_uipi_blocked
+        self._uipi_notified: bool = False
+        self._sleep = sleep_fn
 
         self._silence_detector = SilenceDetector(
             initial_grace_seconds=config.initial_grace_seconds,
@@ -108,6 +148,8 @@ class AudioEngine:
         self._state: EngineState = EngineState.IDLE
         self._status_detail: str | None = None
         self._cooldown_until: float = 0.0
+        self._listening_started_at: float = 0.0
+        self._last_alive_check_at: float = 0.0
 
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=40)
         self._stop_event = threading.Event()
@@ -235,7 +277,8 @@ class AudioEngine:
         if not pcm_bytes or self._paused_event.is_set():
             return
 
-        current_time = self._clock() if now is None else now
+        is_live_clock = now is None
+        current_time = self._clock() if is_live_clock else now
         with self._lock:
             state = self._state
             cfg = self._config
@@ -244,10 +287,31 @@ class AudioEngine:
             if current_time < self._cooldown_until:
                 return
             if self._recognizer.process_wake_frame(pcm_bytes):
-                self._enter_listening_command(cfg, current_time)
+                self._enter_listening_command(
+                    cfg, current_time, is_live_clock=is_live_clock
+                )
             return
 
         if state == EngineState.LISTENING_COMMAND:
+            if (
+                cfg.skydive_process_name
+                and (current_time - self._listening_started_at) >= 2.5
+                and (current_time - self._last_alive_check_at)
+                >= SKYDIVE_POLL_ALIVE_INTERVAL_SECONDS
+            ):
+                self._last_alive_check_at = current_time
+                if not self._is_process_running(cfg.skydive_process_name):
+                    logger.info(
+                        "%s was closed externally; returning to IDLE.",
+                        cfg.skydive_process_name,
+                    )
+                    self._recognizer.reset_all()
+                    self._drain_audio_queue()
+                    with self._lock:
+                        self._cooldown_until = current_time + 1.0
+                    self._set_state(EngineState.IDLE)
+                    return
+
             use_keyword = cfg.stop_mode in ("keyword", "both")
             use_silence = cfg.stop_mode in ("auto_silence", "both")
 
@@ -268,26 +332,181 @@ class AudioEngine:
                     )
                     return
 
-    def _enter_listening_command(self, cfg: AppConfig, now: float) -> None:
+    def _enter_listening_command(
+        self, cfg: AppConfig, now: float, is_live_clock: bool = False
+    ) -> None:
+        if (
+            cfg.launch_mode == "shortcut"
+            and cfg.require_target_process
+            and cfg.target_process_name
+            and not self._is_process_running(cfg.target_process_name)
+        ):
+            logger.warning(
+                "Wake word %r ignored because %s is not running.",
+                cfg.wake_word,
+                cfg.target_process_name,
+            )
+            self._recognizer.reset_all()
+            self._drain_audio_queue()
+            with self._lock:
+                self._cooldown_until = now + 1.0
+            return
+
         logger.info(
-            "Wake word %r detected -> activating Skydive (stop_mode=%s)",
+            "Wake word %r detected -> opening Skydive (launch_mode=%s, stop_mode=%s)",
             cfg.wake_word,
+            cfg.launch_mode,
             cfg.stop_mode,
         )
         self._recognizer.reset_all()
         self._drain_audio_queue()
-        self._actions.send_activate_shortcut(cfg.activate_shortcut)
+
+        skydive_proc = cfg.skydive_process_name
+        already_open = bool(skydive_proc and self._is_process_running(skydive_proc))
+        if already_open:
+            logger.info(
+                "%s is already running; skipping launch to avoid toggling it closed.",
+                skydive_proc,
+            )
+        elif cfg.launch_mode == "executable":
+            launched = self._launch_skydive(cfg.skydive_launch_target)
+            if not launched:
+                logger.error(
+                    "Failed to launch Skydive target %r; staying in IDLE.",
+                    cfg.skydive_launch_target,
+                )
+                with self._lock:
+                    self._cooldown_until = now + 1.0
+                return
+        else:
+            self._actions.send_activate_shortcut(cfg.activate_shortcut)
+
+        hwnd: int | None = None
+        if skydive_proc:
+            hwnd = self._wait_for_process_window(
+                skydive_proc, SKYDIVE_LAUNCH_TIMEOUT_SECONDS
+            )
+
+        if cfg.voice_toggle_shortcut:
+            if skydive_proc and self._is_uipi_blocked(skydive_proc):
+                logger.warning(
+                    "Windows UIPI is blocking %s to %s (target runs elevated). "
+                    "Right-click Hang Glider -> 'Restart as Administrator' so Skydive "
+                    "receives the microphone shortcut.",
+                    "+".join(cfg.voice_toggle_shortcut),
+                    skydive_proc,
+                )
+                if self._on_uipi_blocked is not None and not self._uipi_notified:
+                    self._uipi_notified = True
+                    try:
+                        self._on_uipi_blocked(skydive_proc)
+                    except Exception:
+                        logger.exception("Error inside on_uipi_blocked callback")
+
+            if cfg.voice_toggle_delay_ms > 0:
+                delay_ms = (
+                    min(cfg.voice_toggle_delay_ms, 200)
+                    if already_open
+                    else cfg.voice_toggle_delay_ms
+                )
+                self._sleep(delay_ms / 1000.0)
+
+            allowed_fg = {
+                name.strip().lower()
+                for name in (skydive_proc, cfg.target_process_name)
+                if name and name.strip()
+            }
+            if skydive_proc or cfg.target_process_name:
+                fg = self._get_foreground()
+                if fg is None or fg.strip().lower() not in allowed_fg:
+                    if skydive_proc:
+                        self._focus_process_window(skydive_proc, hwnd)
+                    elif cfg.target_process_name:
+                        self._wait_for_foreground(cfg.target_process_name, 0.8)
+                    fg = self._get_foreground()
+
+                if fg is not None and fg.strip().lower() in allowed_fg:
+                    self._actions.send_voice_toggle_shortcut(
+                        cfg.voice_toggle_shortcut
+                    )
+                    logger.info(
+                        "Sent voice toggle shortcut %s to %s.",
+                        "+".join(cfg.voice_toggle_shortcut),
+                        fg,
+                    )
+                else:
+                    expected = ", ".join(
+                        p for p in (skydive_proc, cfg.target_process_name) if p
+                    )
+                    logger.warning(
+                        "Skipped voice toggle shortcut %s: foreground is %r (expected %s).",
+                        "+".join(cfg.voice_toggle_shortcut),
+                        fg,
+                        expected,
+                    )
+            else:
+                self._actions.send_voice_toggle_shortcut(cfg.voice_toggle_shortcut)
+                logger.info(
+                    "Sent voice toggle shortcut %s (process targeting disabled).",
+                    "+".join(cfg.voice_toggle_shortcut),
+                )
+
         self._actions.play_start_tone(cfg.sound_feedback)
+        self._recognizer.reset_all()
+        self._drain_audio_queue()
+        effective_now = self._clock() if is_live_clock else now
         with self._lock:
-            self._silence_detector.start(now)
+            self._silence_detector.start(effective_now)
+            self._listening_started_at = effective_now
+            self._last_alive_check_at = effective_now
         self._set_state(EngineState.LISTENING_COMMAND)
 
     def _exit_listening_command(
         self, cfg: AppConfig, reason: str, now: float
     ) -> None:
-        logger.info("Stopping Skydive (reason=%s)", reason)
-        self._actions.send_stop_shortcut(cfg.stop_shortcut)
-        self._actions.play_stop_tone(cfg.sound_feedback)
+        skydive_proc = cfg.skydive_process_name
+        if skydive_proc and not self._is_process_running(skydive_proc):
+            logger.info(
+                "Skydive (%s) is already closed; returning to IDLE (reason=%s).",
+                skydive_proc,
+                reason,
+            )
+        else:
+            logger.info("Closing Skydive (reason=%s)", reason)
+            closed = False
+            if cfg.close_via_window and skydive_proc:
+                posted = self._close_process_windows(skydive_proc)
+                if posted > 0 and self._wait_for_process_exit(
+                    skydive_proc, SKYDIVE_CLOSE_WAIT_SECONDS
+                ):
+                    closed = True
+                    logger.info("Closed %s cleanly via WM_CLOSE.", skydive_proc)
+
+            if not closed and cfg.force_close_on_timeout and skydive_proc:
+                killed = self._terminate_process(skydive_proc)
+                if killed > 0 and self._wait_for_process_exit(skydive_proc, 0.5):
+                    closed = True
+                    logger.info(
+                        "Closed %s via process termination fallback (pids=%d).",
+                        skydive_proc,
+                        killed,
+                    )
+
+            if not closed and cfg.stop_shortcut:
+                can_send_fallback = (
+                    not cfg.require_target_process
+                    or not cfg.target_process_name
+                    or self._is_process_running(cfg.target_process_name)
+                )
+                if can_send_fallback:
+                    self._actions.send_stop_shortcut(cfg.stop_shortcut)
+                else:
+                    logger.info(
+                        "Skipping close shortcut fallback because %s is not running.",
+                        cfg.target_process_name,
+                    )
+            self._actions.play_stop_tone(cfg.sound_feedback)
+
         self._recognizer.reset_all()
         self._drain_audio_queue()
         with self._lock:

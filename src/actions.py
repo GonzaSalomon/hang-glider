@@ -81,39 +81,70 @@ class ActionDispatcher:
             self._keyboard = Controller()
         return self._keyboard
 
-    def send_activate_shortcut(self, keys: tuple[str, ...]) -> None:
-        """Press and release the configured activation hotkey chord (default: Ctrl+Shift+Space)."""
+    def send_shortcut_chord(
+        self, keys: tuple[str, ...], label: str = "shortcut"
+    ) -> None:
+        """Press and release a hotkey chord with clean Win32 modifier timing."""
         try:
             resolved = [_resolve_pynput_key(name) for name in keys]
         except ValueError as exc:
-            logger.error("Cannot send activate shortcut %s: %s", list(keys), exc)
+            logger.error("Cannot send %s %s: %s", label, list(keys), exc)
             return
 
         if not resolved:
-            logger.warning("Activate shortcut is empty; nothing sent.")
+            logger.warning("%s is empty; nothing sent.", label.capitalize())
             return
+
+        modifiers = resolved[:-1]
+        main_key = resolved[-1]
 
         with self._keyboard_lock:
             kb = self._get_keyboard()
-            pressed: list[Any] = []
+            pressed_modifiers: list[Any] = []
+            main_pressed = False
             try:
-                for key in resolved:
-                    kb.press(key)
-                    pressed.append(key)
-                time.sleep(0.025)
+                for mod in modifiers:
+                    kb.press(mod)
+                    pressed_modifiers.append(mod)
+                if modifiers:
+                    time.sleep(0.035)
+                kb.press(main_key)
+                main_pressed = True
+                time.sleep(0.050)
             except Exception:
-                logger.exception("Failed while pressing activate shortcut %s", list(keys))
+                logger.exception("Failed while pressing %s %s", label, list(keys))
             finally:
-                for key in reversed(pressed):
+                if main_pressed:
                     try:
-                        kb.release(key)
+                        kb.release(main_key)
                     except Exception:
-                        logger.exception("Failed while releasing key %r", key)
+                        logger.exception("Failed while releasing key %r", main_key)
+                if pressed_modifiers:
+                    time.sleep(0.025)
+                for mod in reversed(pressed_modifiers):
+                    try:
+                        kb.release(mod)
+                    except Exception:
+                        logger.exception("Failed while releasing key %r", mod)
 
-        logger.debug("Sent activate shortcut: %s", "+".join(keys))
+        logger.debug("Sent %s: %s", label, "+".join(keys))
 
-    def send_stop_shortcut(self, stop_cfg: StopShortcutConfig) -> None:
-        """Send the configured stop key sequence (default: double Esc, 150 ms interval)."""
+    def send_activate_shortcut(self, keys: tuple[str, ...]) -> None:
+        """Press and release the configured activation hotkey chord (default: Ctrl+Shift+Space)."""
+        self.send_shortcut_chord(keys, label="activate shortcut")
+
+    def send_voice_toggle_shortcut(self, keys: tuple[str, ...]) -> None:
+        """Press and release the configured voice-mode toggle chord (default: Ctrl+D)."""
+        self.send_shortcut_chord(keys, label="voice toggle shortcut")
+
+    def send_stop_shortcut(
+        self, stop_cfg: tuple[str, ...] | StopShortcutConfig
+    ) -> None:
+        """Send the configured stop/close shortcut (chord tuple or legacy repeated key)."""
+        if isinstance(stop_cfg, tuple):
+            self.send_shortcut_chord(stop_cfg, label="stop/close shortcut")
+            return
+
         try:
             key = _resolve_pynput_key(stop_cfg.key)
         except ValueError as exc:
