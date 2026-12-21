@@ -27,7 +27,7 @@ Say a wake word locally to open **Skydive** directly (`Skydive.exe`) and toggle 
    ```
 3. Extract the zip to a permanent folder (e.g., `C:\Tools\hang-glider\`) and double-click `hang-glider.exe`.
 4. On first run, `hang-glider.exe` automatically downloads the ~40 MB local Vosk English model into `models/` and shows a Windows tray notification when ready.
-5. Make sure the ChatGPT desktop app is installed with Skydive enabled. Because Windows runs `Skydive.exe` with elevated integrity (`High Integrity / UIAccess`), right-click the **Hang Glider** tray icon → **Restart as Administrator** (or click **Restart as Admin** inside **Open Config**) so Windows UIPI allows `Ctrl + D` to reach `Skydive.exe`.
+5. Make sure the ChatGPT desktop app is installed with Skydive enabled. Because Windows runs `Skydive.exe` with elevated integrity (`High Integrity / UIAccess`), `hang-glider.exe` embeds a `--uac-admin` manifest and automatically requests Windows Administrator elevation (UAC) on startup so `Ctrl + D`, automatic **`Continue`** pill confirmation, and clean `WM_CLOSE` reach `Skydive.exe` out of the box.
 
 > **Windows SmartScreen Note:** Because `hang-glider.exe` is an open-source PyInstaller build without a paid EV code-signing certificate, Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch. You can verify the `SHA256SUMS.txt` checksum, inspect the source code, or build locally from source with `build.bat --install`.
 
@@ -172,6 +172,7 @@ Stay quiet for ~5 seconds, speak normally for ~5 seconds, then press `Ctrl+C` to
   "activate_shortcut": ["ctrl", "shift", "space"],
   "voice_toggle_shortcut": ["ctrl", "d"],
   "voice_toggle_delay_ms": 1000,
+  "auto_continue_trial_pill": true,
   "target_process_name": "ChatGPT.exe",
   "skydive_process_name": "Skydive.exe",
   "require_target_process": true,
@@ -199,6 +200,7 @@ Stay quiet for ~5 seconds, speak normally for ~5 seconds, then press `Ctrl+C` to
 | `activate_shortcut` | `["ctrl", "shift", "space"]` | Key list or `"ctrl+shift+space"` | Used only when `launch_mode` is `"shortcut"`. |
 | `voice_toggle_shortcut` | `["ctrl", "d"]` | Key list, `"ctrl+d"`, or `null` | Shortcut sent after focusing `Skydive.exe` (or `ChatGPT.exe`) to enter voice mode. Set to `null` or `[]` to disable. |
 | `voice_toggle_delay_ms` | `1000` | `0`–`5000` | Delay in ms after Skydive window appears (on cold launch) before focusing and sending `voice_toggle_shortcut`. |
+| `auto_continue_trial_pill` | `true` | `true` / `false` | If Skydive's `"Paused · ... [ Continue ]"` notice pill appears after `Ctrl + D`, automatically clicks `Continue` (strictly verified via `WindowFromPoint` inside `Skydive.exe`, restoring the cursor). |
 | `target_process_name` | `"ChatGPT.exe"` | Executable name or `null` | Host Windows process allowed for focus/shortcut fallback guards. |
 | `skydive_process_name` | `"Skydive.exe"` | Executable name or `null` | Dedicated Skydive process used for window detection, focus, `WM_CLOSE`, process-only fallback close, and external-close auto-sync. |
 | `require_target_process` | `true` | `true` / `false` | In `"shortcut"` mode, skips sending shortcuts if `target_process_name` is not running. |

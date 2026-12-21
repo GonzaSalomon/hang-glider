@@ -40,6 +40,7 @@ echo Running PyInstaller (--onefile --noconsole)...
     --clean ^
     --onefile ^
     --noconsole ^
+    --uac-admin ^
     --name "hang-glider" ^
     --icon "assets\hang-glider.ico" ^
     --paths "." ^

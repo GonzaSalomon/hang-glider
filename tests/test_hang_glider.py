@@ -28,7 +28,11 @@ from src.constants import (
     DEFAULT_WAKE_WORD,
     VOICE_SHORTCUT_PRESETS,
 )
-from src.win_guard import is_uipi_blocked
+from src.win_guard import (
+    _compute_continue_button_point,
+    _pick_skydive_notice_pill,
+    is_uipi_blocked,
+)
 from src.model_downloader import ModelDownloadError, _safe_extract_zip, is_model_ready
 from src.recognizer import (
     KeywordRecognizer,
@@ -461,6 +465,9 @@ class TestAudioEngineStateMachine(unittest.TestCase):
         initial_grace_seconds: float = 7.0,
         silence_timeout_seconds: float = 7.0,
         uipi_blocked: bool = False,
+        auto_continue_trial_pill: bool = True,
+        pill_before: Any = None,
+        pill_after: Any = None,
     ) -> tuple[AudioEngine, FakeActions, list[FakeKaldiRecognizer], list[EngineState], dict[str, Any]]:
         created: list[FakeKaldiRecognizer] = []
         spy: dict[str, Any] = {
@@ -471,6 +478,8 @@ class TestAudioEngineStateMachine(unittest.TestCase):
             "close_calls": [],
             "focus_calls": [],
             "uipi_events": [],
+            "pill_clicks": [],
+            "wait_pill_calls": 0,
         }
         seq_iter = iter(skydive_running_seq or [])
 
@@ -517,6 +526,7 @@ class TestAudioEngineStateMachine(unittest.TestCase):
             stop_word="stop sky",
             stop_mode=stop_mode,
             launch_mode=launch_mode,
+            auto_continue_trial_pill=auto_continue_trial_pill,
             force_close_on_timeout=force_close_on_timeout,
             stop_shortcut=stop_shortcut,
             initial_grace_seconds=initial_grace_seconds,
@@ -531,6 +541,14 @@ class TestAudioEngineStateMachine(unittest.TestCase):
         )
         actions = FakeActions()
         states: list[EngineState] = []
+
+        def wait_pill(_proc_name: str, _timeout: float) -> Any:
+            spy["wait_pill_calls"] += 1
+            return pill_after
+
+        def click_pill(proc_name: str, pill: Any) -> bool:
+            spy["pill_clicks"].append((proc_name, pill))
+            return True
 
         engine = AudioEngine(
             config=cfg,
@@ -548,6 +566,9 @@ class TestAudioEngineStateMachine(unittest.TestCase):
             terminate_process_fn=terminate_fn,
             is_uipi_blocked_fn=lambda _: uipi_blocked,
             on_uipi_blocked=lambda proc: spy["uipi_events"].append(proc),
+            find_notice_pill_fn=lambda _: pill_before,
+            wait_for_notice_pill_fn=wait_pill,
+            click_notice_continue_fn=click_pill,
             sleep_fn=lambda _: None,
         )
         return engine, actions, created, states, spy
@@ -869,6 +890,56 @@ class TestAudioEngineStateMachine(unittest.TestCase):
         self.assertEqual(spy["uipi_events"], ["Skydive.exe"])
         self.assertEqual(engine.state, EngineState.LISTENING_COMMAND)
 
+    def test_auto_continue_clicks_only_when_new_notice_pill_appears(self) -> None:
+        pill = (0x5555, "WinUIDesktopWin32WindowClass", "Skydive task", (821, 60, 278, 28))
+        quiet = make_pcm_frame(50)
+
+        # Case 1: new pill appears after Ctrl+D -> clicks Continue once
+        eng1, actions1, created1, _, spy1 = self._build_engine(
+            skydive_running_seq=[False],
+            pill_before=None,
+            pill_after=pill,
+        )
+        created1[0].push(True, "skydive")
+        eng1.process_audio_frame(quiet, now=1.0)
+        self.assertEqual(actions1.voice_toggles, [("ctrl", "d")])
+        self.assertEqual(spy1["wait_pill_calls"], 1)
+        self.assertEqual(spy1["pill_clicks"], [("Skydive.exe", pill)])
+
+        # Case 2: no pill appears -> proceeds with zero clicks
+        eng2, _, created2, _, spy2 = self._build_engine(
+            skydive_running_seq=[False],
+            pill_before=None,
+            pill_after=None,
+        )
+        created2[0].push(True, "skydive")
+        eng2.process_audio_frame(quiet, now=1.0)
+        self.assertEqual(spy2["wait_pill_calls"], 1)
+        self.assertEqual(spy2["pill_clicks"], [])
+
+        # Case 3: pill already present before Ctrl+D -> does not click
+        eng3, _, created3, _, spy3 = self._build_engine(
+            skydive_running_seq=[False],
+            pill_before=pill,
+            pill_after=pill,
+        )
+        created3[0].push(True, "skydive")
+        eng3.process_audio_frame(quiet, now=1.0)
+        self.assertEqual(spy3["wait_pill_calls"], 0)
+        self.assertEqual(spy3["pill_clicks"], [])
+
+        # Case 4: disabled via config -> never waits or clicks
+        eng4, _, created4, _, spy4 = self._build_engine(
+            skydive_running_seq=[False],
+            auto_continue_trial_pill=False,
+            pill_before=None,
+            pill_after=pill,
+        )
+        created4[0].push(True, "skydive")
+        eng4.process_audio_frame(quiet, now=1.0)
+        self.assertEqual(spy4["wait_pill_calls"], 0)
+        self.assertEqual(spy4["pill_clicks"], [])
+
 
 class TestModelDownloader(unittest.TestCase):
     def test_is_model_ready_checks_required_subfolders(self) -> None:
@@ -1098,6 +1169,49 @@ class TestTrayHelpers(unittest.TestCase):
                 audio_device=None,
                 sound_feedback=True,
             )
+
+    def test_notice_pill_picker_and_continue_button_point(self) -> None:
+        windows = [
+            (0x1, "WinUIDesktopWin32WindowClass", "Skydive", (0, -8, 1920, 240)),
+            (0x2, "OpenAI.Skydive.Overlay", "", (817, -5, 286, 82)),
+            (0x3, "WinUIDesktopWin32WindowClass", "Skydive task", (-32000, -32000, 278, 28)),
+            (0x4, "WinUIDesktopWin32WindowClass", "Skydive task", (821, 60, 278, 28)),
+        ]
+        picked = _pick_skydive_notice_pill(windows)
+        self.assertEqual(picked, windows[3])
+        self.assertIsNone(_pick_skydive_notice_pill(windows[:3]))
+
+        self.assertEqual(_compute_continue_button_point((821, 60, 278, 28), dpi=96), (1065, 74))
+        self.assertEqual(_compute_continue_button_point((821, 60, 278, 28), dpi=144), (1048, 74))
+
+    def test_auto_continue_trial_pill_config_and_form(self) -> None:
+        from src.settings_ui import parse_settings_form
+
+        self.assertTrue(validate_config_dict({}).auto_continue_trial_pill)
+        self.assertFalse(
+            validate_config_dict({"auto_continue_trial_pill": False}).auto_continue_trial_pill
+        )
+        with self.assertLogs("src.config", level="WARNING"):
+            self.assertTrue(
+                validate_config_dict({"auto_continue_trial_pill": "yes"}).auto_continue_trial_pill
+            )
+
+        parsed = parse_settings_form(
+            wake_word="skydive",
+            stop_word="stop sky",
+            stop_mode_label="Both",
+            voice_shortcut_label="Ctrl + D",
+            voice_toggle_delay_ms="1000",
+            launch_mode_label="Direct Executable (Recommended)",
+            silence_timeout_seconds="7",
+            initial_grace_seconds="7",
+            silence_rms_threshold="350",
+            cooldown_seconds="3",
+            audio_device=None,
+            sound_feedback=True,
+            auto_continue_trial_pill=False,
+        )
+        self.assertFalse(parsed["auto_continue_trial_pill"])
 
 
 if __name__ == "__main__":

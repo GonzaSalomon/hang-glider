@@ -62,6 +62,8 @@ DEFAULT_SKYDIVE_LAUNCH_TARGET: str = (
 DEFAULT_ACTIVATE_SHORTCUT: tuple[str, ...] = ("ctrl", "shift", "space")
 DEFAULT_VOICE_TOGGLE_SHORTCUT: tuple[str, ...] = ("ctrl", "d")
 DEFAULT_VOICE_TOGGLE_DELAY_MS: int = 1000
+DEFAULT_AUTO_CONTINUE_TRIAL_PILL: bool = True
+SKYDIVE_NOTICE_PILL_WAIT_SECONDS: float = 0.90
 VOICE_SHORTCUT_PRESETS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Ctrl + D", ("ctrl", "d")),
     ("Ctrl + Shift + Space", ("ctrl", "shift", "space")),

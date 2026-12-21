@@ -17,13 +17,16 @@ from src.constants import (
     MIC_RECONNECT_INTERVAL_SECONDS,
     SKYDIVE_CLOSE_WAIT_SECONDS,
     SKYDIVE_LAUNCH_TIMEOUT_SECONDS,
+    SKYDIVE_NOTICE_PILL_WAIT_SECONDS,
     SKYDIVE_POLL_ALIVE_INTERVAL_SECONDS,
     STREAM_STALL_TIMEOUT_SECONDS,
 )
 from src.recognizer import KeywordRecognizer
 from src.vad import SilenceDetector, calculate_rms
 from src.win_guard import (
+    click_skydive_notice_continue,
     close_process_windows,
+    find_skydive_notice_pill,
     focus_process_window,
     get_foreground_process_name,
     is_process_running,
@@ -33,6 +36,7 @@ from src.win_guard import (
     wait_for_foreground_process,
     wait_for_process_exit,
     wait_for_process_window,
+    wait_for_skydive_notice_pill,
 )
 
 logger = logging.getLogger(__name__)
@@ -116,6 +120,9 @@ class AudioEngine:
         terminate_process_fn: Callable[[str], int] = terminate_process,
         is_uipi_blocked_fn: Callable[[str], bool] = is_uipi_blocked,
         on_uipi_blocked: Callable[[str], None] | None = None,
+        find_notice_pill_fn: Callable[[str], Any] = find_skydive_notice_pill,
+        wait_for_notice_pill_fn: Callable[[str, float], Any] = wait_for_skydive_notice_pill,
+        click_notice_continue_fn: Callable[[str, Any], bool] = click_skydive_notice_continue,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._lock = threading.RLock()
@@ -135,6 +142,9 @@ class AudioEngine:
         self._terminate_process = terminate_process_fn
         self._is_uipi_blocked = is_uipi_blocked_fn
         self._on_uipi_blocked = on_uipi_blocked
+        self._find_notice_pill = find_notice_pill_fn
+        self._wait_for_notice_pill = wait_for_notice_pill_fn
+        self._click_notice_continue = click_notice_continue_fn
         self._uipi_notified: bool = False
         self._sleep = sleep_fn
 
@@ -426,6 +436,11 @@ class AudioEngine:
                     fg = self._get_foreground()
 
                 if fg is not None and fg.strip().lower() in allowed_fg:
+                    had_pill_before = bool(
+                        cfg.auto_continue_trial_pill
+                        and skydive_proc
+                        and self._find_notice_pill(skydive_proc) is not None
+                    )
                     self._actions.send_voice_toggle_shortcut(
                         cfg.voice_toggle_shortcut
                     )
@@ -434,6 +449,17 @@ class AudioEngine:
                         "+".join(cfg.voice_toggle_shortcut),
                         fg,
                     )
+                    if (
+                        cfg.auto_continue_trial_pill
+                        and skydive_proc
+                        and not had_pill_before
+                    ):
+                        pill = self._wait_for_notice_pill(
+                            skydive_proc, SKYDIVE_NOTICE_PILL_WAIT_SECONDS
+                        )
+                        if pill is not None:
+                            if self._click_notice_continue(skydive_proc, pill):
+                                self._sleep(0.35)
                 else:
                     expected = ", ".join(
                         p for p in (skydive_proc, cfg.target_process_name) if p

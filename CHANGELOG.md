@@ -2,6 +2,14 @@
 
 All notable changes to `hang-glider` will be documented in this file.
 
+## [1.0.1] - 2026-12-20
+
+### Added
+- Automatic checker for Skydive's `"Paused · ... [ Continue ]"` notice pill (`auto_continue_trial_pill`, default `true`): if a new `Skydive task` notice pill appears after `Ctrl + D`, `hang-glider` verifies the target point belongs to `Skydive.exe` (`WindowFromPoint`), clicks **Continue**, restores the mouse cursor, and waits briefly before starting the silence timer. Configurable via `config.json` and the **Open Config** Settings GUI.
+
+### Changed
+- Embedded `--uac-admin` in `build.bat` so `hang-glider.exe` always requests official Windows Administrator elevation (UAC) on startup, ensuring Windows UIPI allows `Ctrl + D`, **Continue** clicks, and clean `WM_CLOSE` to reach elevated `Skydive.exe` automatically.
+
 ## [1.0.0] - 2026-12-20
 
 ### Added

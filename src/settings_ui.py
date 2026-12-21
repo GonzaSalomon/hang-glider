@@ -110,6 +110,7 @@ def parse_settings_form(
     cooldown_seconds: str,
     audio_device: int | str | None,
     sound_feedback: bool,
+    auto_continue_trial_pill: bool = True,
     current_voice_shortcut: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Parse and validate Settings UI form values into a ConfigManager.update_config dict."""
@@ -158,6 +159,7 @@ def parse_settings_form(
         "cooldown_seconds": cooldown,
         "audio_device": audio_device,
         "sound_feedback": bool(sound_feedback),
+        "auto_continue_trial_pill": bool(auto_continue_trial_pill),
     }
 
 
@@ -306,6 +308,7 @@ class SettingsWindowController:
                 value=_find_matching_device_label(devices, cfg.audio_device)
             )
             sound_var = tk.BooleanVar(value=cfg.sound_feedback)
+            auto_continue_var = tk.BooleanVar(value=cfg.auto_continue_trial_pill)
             initial_startup = is_startup_enabled()
             startup_var = tk.BooleanVar(value=initial_startup)
             error_var = tk.StringVar(value="")
@@ -390,8 +393,14 @@ class SettingsWindowController:
                 width=30,
             ).grid(row=2, column=1, sticky="ew", pady=3)
 
+            ttk.Checkbutton(
+                act_frame,
+                text="Auto-click Continue if Skydive shows pause notice",
+                variable=auto_continue_var,
+            ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
             elev_row = ttk.Frame(act_frame)
-            elev_row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            elev_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
             elev_row.columnconfigure(0, weight=1)
 
             if is_process_elevated():
@@ -542,6 +551,7 @@ class SettingsWindowController:
                         cooldown_seconds=cooldown_var.get(),
                         audio_device=device_label_to_val.get(mic_var.get()),
                         sound_feedback=bool(sound_var.get()),
+                        auto_continue_trial_pill=bool(auto_continue_var.get()),
                         current_voice_shortcut=cfg.voice_toggle_shortcut,
                     )
                 except ValueError as exc:

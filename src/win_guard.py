@@ -601,6 +601,176 @@ def relaunch_as_admin(extra_args: str = "--restarting") -> bool:
     return int(res or 0) > 32
 
 
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
+
+
+def _pick_skydive_notice_pill(windows: list[WindowInfo]) -> WindowInfo | None:
+    """Return the visible on-screen 'Skydive task' pause/continue notice pill if present."""
+    for info in windows:
+        _hwnd, class_name, title, (left, _top, width, height) = info
+        if (
+            class_name == "WinUIDesktopWin32WindowClass"
+            and title.strip().lower() == "skydive task"
+            and left > -10000
+            and 140 <= width <= 650
+            and 18 <= height <= 72
+        ):
+            return info
+    return None
+
+
+def _compute_continue_button_point(
+    rect: tuple[int, int, int, int], dpi: int = 96
+) -> tuple[int, int]:
+    """Compute the screen center of the blue 'Continue' button inside a notice pill."""
+    left, top, width, height = rect
+    scale = max(0.5, dpi / 96.0)
+    offset_from_right = int(round(34 * scale))
+    click_x = max(
+        left + width // 2,
+        min(left + width - 6, left + width - offset_from_right),
+    )
+    click_y = top + height // 2
+    return (click_x, click_y)
+
+
+def find_skydive_notice_pill(
+    process_name: str,
+    find_windows_fn: Callable[[str, bool], list[WindowInfo]] = find_process_windows,
+) -> WindowInfo | None:
+    """Return the currently visible Skydive notice pill WindowInfo, or None."""
+    if not process_name:
+        return None
+    return _pick_skydive_notice_pill(find_windows_fn(process_name, True))
+
+
+def wait_for_skydive_notice_pill(
+    process_name: str,
+    timeout_seconds: float = 0.90,
+    poll_interval: float = 0.08,
+    find_windows_fn: Callable[[str, bool], list[WindowInfo]] = find_process_windows,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> WindowInfo | None:
+    """Poll up to timeout_seconds for a Skydive notice pill to appear."""
+    if not process_name:
+        return None
+    deadline = clock() + max(0.0, timeout_seconds)
+    while True:
+        pill = find_skydive_notice_pill(process_name, find_windows_fn=find_windows_fn)
+        if pill is not None:
+            return pill
+        if clock() >= deadline:
+            return None
+        sleep_fn(poll_interval)
+
+
+def click_skydive_notice_continue(process_name: str, pill: WindowInfo) -> bool:
+    """Click the 'Continue' button on a verified Skydive notice pill and restore cursor."""
+    if sys.platform != "win32" or not process_name or pill is None:
+        return False
+
+    hwnd, _cls, _title, rect = pill
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+    user32.GetDpiForWindow.restype = wintypes.UINT
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos.restype = wintypes.BOOL
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+
+    try:
+        dpi = int(user32.GetDpiForWindow(hwnd) or 96)
+    except Exception:
+        dpi = 96
+
+    click_x, click_y = _compute_continue_button_point(rect, dpi=dpi)
+
+    hit_hwnd = user32.WindowFromPoint(wintypes.POINT(click_x, click_y))
+    hit_pid = wintypes.DWORD(0)
+    if hit_hwnd:
+        user32.GetWindowThreadProcessId(hit_hwnd, ctypes.byref(hit_pid))
+    hit_proc = _get_process_basename(int(hit_pid.value))
+    if hit_proc is None or hit_proc.strip().lower() != process_name.strip().lower():
+        logger.warning(
+            "Skipped clicking Continue on notice pill: point (%d, %d) belongs to %r (expected %s).",
+            click_x,
+            click_y,
+            hit_proc,
+            process_name,
+        )
+        return False
+
+    vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+    vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+    vw = max(1, int(user32.GetSystemMetrics(78)) - 1)  # SM_CXVIRTUALSCREEN - 1
+    vh = max(1, int(user32.GetSystemMetrics(79)) - 1)  # SM_CYVIRTUALSCREEN - 1
+
+    def _send_mouse(px: int, py: int, flags: int) -> None:
+        ax = int((px - vx) * 65535 / vw)
+        ay = int((py - vy) * 65535 / vh)
+        inp = _INPUT(
+            type=0,
+            u=_INPUT_UNION(
+                mi=_MOUSEINPUT(
+                    dx=ax,
+                    dy=ay,
+                    mouseData=0,
+                    dwFlags=flags | 0x4000 | 0x8000,  # VIRTUALDESK | ABSOLUTE
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+    orig = wintypes.POINT()
+    has_orig = bool(user32.GetCursorPos(ctypes.byref(orig)))
+    try:
+        _send_mouse(click_x, click_y, 0x0001)  # MOUSEEVENTF_MOVE
+        time.sleep(0.05)
+        _send_mouse(click_x, click_y, 0x0001 | 0x0002)  # LEFTDOWN
+        time.sleep(0.04)
+        _send_mouse(click_x, click_y, 0x0001 | 0x0004)  # LEFTUP
+        time.sleep(0.05)
+    finally:
+        if has_orig:
+            _send_mouse(int(orig.x), int(orig.y), 0x0001)
+            user32.SetCursorPos(int(orig.x), int(orig.y))
+
+    logger.info(
+        "Clicked Continue on Skydive notice pill at (%d, %d) (rect=%s).",
+        click_x,
+        click_y,
+        rect,
+    )
+    return True
+
+
 def terminate_process(process_name: str) -> int:
     """Strictly terminate processes whose executable basename matches process_name.
 

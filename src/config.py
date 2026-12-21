@@ -17,6 +17,7 @@ from src.constants import (
     ALLOWED_WAKE_WORDS,
     CONFIG_POLL_INTERVAL_SECONDS,
     DEFAULT_ACTIVATE_SHORTCUT,
+    DEFAULT_AUTO_CONTINUE_TRIAL_PILL,
     DEFAULT_CLOSE_VIA_WINDOW,
     DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_FORCE_CLOSE_ON_TIMEOUT,
@@ -74,6 +75,7 @@ class AppConfig:
     activate_shortcut: tuple[str, ...] = DEFAULT_ACTIVATE_SHORTCUT
     voice_toggle_shortcut: tuple[str, ...] = DEFAULT_VOICE_TOGGLE_SHORTCUT
     voice_toggle_delay_ms: int = DEFAULT_VOICE_TOGGLE_DELAY_MS
+    auto_continue_trial_pill: bool = DEFAULT_AUTO_CONTINUE_TRIAL_PILL
     target_process_name: str | None = DEFAULT_TARGET_PROCESS_NAME
     skydive_process_name: str | None = DEFAULT_SKYDIVE_PROCESS_NAME
     require_target_process: bool = DEFAULT_REQUIRE_TARGET_PROCESS
@@ -103,6 +105,7 @@ class AppConfig:
                 else None
             ),
             "voice_toggle_delay_ms": self.voice_toggle_delay_ms,
+            "auto_continue_trial_pill": self.auto_continue_trial_pill,
             "target_process_name": self.target_process_name,
             "skydive_process_name": self.skydive_process_name,
             "require_target_process": self.require_target_process,
@@ -421,6 +424,18 @@ def validate_config_dict(raw: dict[str, Any]) -> AppConfig:
         min_value=0,
         max_value=5000,
     )
+    raw_auto_continue = raw.get(
+        "auto_continue_trial_pill", DEFAULT_AUTO_CONTINUE_TRIAL_PILL
+    )
+    if isinstance(raw_auto_continue, bool):
+        auto_continue_trial_pill = raw_auto_continue
+    else:
+        logger.warning(
+            "Invalid 'auto_continue_trial_pill' value %r (expected boolean). Falling back to %s.",
+            raw_auto_continue,
+            DEFAULT_AUTO_CONTINUE_TRIAL_PILL,
+        )
+        auto_continue_trial_pill = DEFAULT_AUTO_CONTINUE_TRIAL_PILL
     target_process_name = _validate_target_process_name(
         raw.get("target_process_name", _MISSING),
         field_name="target_process_name",
@@ -526,6 +541,7 @@ def validate_config_dict(raw: dict[str, Any]) -> AppConfig:
         activate_shortcut=activate_shortcut,
         voice_toggle_shortcut=voice_toggle_shortcut,
         voice_toggle_delay_ms=voice_toggle_delay_ms,
+        auto_continue_trial_pill=auto_continue_trial_pill,
         target_process_name=target_process_name,
         skydive_process_name=skydive_process_name,
         require_target_process=require_target_process,
